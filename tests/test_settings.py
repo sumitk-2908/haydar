@@ -22,11 +22,14 @@ def test_settings_constructs(qtbot, tmp_haydar):
     assert w.tab_widget.tabText(4) == "What's New"
 
     assert w.windowTitle() == "Haydar Settings"
-    assert w.width() == 600
-    assert w.height() == 520
+    assert w.width() == 770   # 740px Split Rail card + 15px shadow margins
+    assert w.height() == 550  # 520px min height + 15px shadow margins
 
     assert bool(w.windowFlags() & Qt.Window)
+    assert bool(w.windowFlags() & Qt.FramelessWindowHint)
     assert bool(w.windowFlags() & Qt.WindowStaysOnTopHint)
+    assert w.default_mode_combo.count() == 2
+    assert w.reset_btn.accessibleName() == "Reset defaults"
 
 def test_settings_ocr_detection_is_nonblocking(qtbot, tmp_haydar, monkeypatch):
     """Constructing the window must not serialize on Tesseract detection.
@@ -124,23 +127,22 @@ def test_settings_renders_each_ocr_state(qtbot, tmp_haydar, monkeypatch, info, e
 
 
 def test_ocr_instruction_dialog_uses_plain_text(qtbot, tmp_haydar, monkeypatch):
+    from haydar.ui.components import InfoModal
+
     monkeypatch.setattr(
         "haydar.ui.settings.detect_tesseract",
         lambda: TesseractInfo(TesseractStatus.NOT_FOUND, None, None),
     )
-    monkeypatch.setattr(QMessageBox, "exec", MagicMock(return_value=QMessageBox.Ok))
+    monkeypatch.setattr(InfoModal, "exec", MagicMock(return_value=1))
     w = SettingsWindow(HaydarConfig(folders=[], initialized=True))
     qtbot.addWidget(w)
 
     w._show_ocr_install_instructions()
 
-    dialog = w.findChild(QMessageBox)
+    dialog = w.findChild(InfoModal)
     assert dialog is not None
     assert dialog.textFormat() == pytest.importorskip("PySide6.QtCore").Qt.PlainText
-    # §19: never sends a normal user to pip, Winget, PATH, or the CLI. The
-    # shipped manifest is unreviewed, so this dialog explains how to install the
-    # engine directly (§19 amended 2026-08-11) rather than offering a one-click
-    # install that would always fail.
+    # §19: never sends a normal user to pip, Winget, PATH, or the CLI.
     lowered = dialog.text().lower()
     assert "tesseract" in lowered
     assert "never uploaded" in lowered
@@ -225,7 +227,7 @@ def test_search_tab_inputs_and_hotkey_validation(qtbot, tmp_haydar, monkeypatch)
     config = HaydarConfig(folders=["/some/path"], initialized=True)
     w = SettingsWindow(config)
     qtbot.addWidget(w)
-    w.tab_widget.setCurrentIndex(1)  # Search tab
+    w.tab_widget.setCurrentIndex(0)  # Start on a different tab to verify focus jump
     w.show()
 
     w.hotkey_edit.setText("invalid hotkey")
@@ -233,14 +235,27 @@ def test_search_tab_inputs_and_hotkey_validation(qtbot, tmp_haydar, monkeypatch)
     w.limit_spin.setValue(20)
 
     mock_save = MagicMock()
+    mock_hide = MagicMock()
     monkeypatch.setattr(w.config, "save", mock_save)
-    monkeypatch.setattr(w, "hide", MagicMock())
+    monkeypatch.setattr(w, "hide", mock_hide)
 
     w._apply()
 
-    assert mock_save.call_count == 1
+    assert mock_save.call_count == 0
+    assert mock_hide.call_count == 0
+    assert w.tab_widget.currentIndex() == 1
     assert not w.hotkey_error_label.isHidden()
-    assert w.config.hotkey == "invalid hotkey"
+    assert w.config.hotkey == "<ctrl>+<space>"
+    assert w.config.watcher_debounce_seconds == 0.5
+    assert w.config.results_limit == 10
+
+    w.hotkey_edit.setText("<ctrl>+<shift>+f")
+    w._apply()
+
+    assert mock_save.call_count == 1
+    assert mock_hide.call_count == 1
+    assert w.hotkey_error_label.isHidden()
+    assert w.config.hotkey == "<ctrl>+<shift>+f"
     assert w.config.watcher_debounce_seconds == 1.5
     assert w.config.results_limit == 20
 

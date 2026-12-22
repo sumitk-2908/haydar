@@ -58,10 +58,14 @@ class ApplicationService:
         watcher_factory: Callable[[HaydarConfig], object] | None = None,
     ) -> None:
         self.config = config
+        self._store_lock = threading.RLock()
+        self._shared_store: object | None = None
         self.lifecycle = IndexLifecycle(config)
         self.setup = setup_coordinator or SetupCoordinator(config)
         self.jobs = job_coordinator or IndexJobCoordinator(
-            config, lifecycle=self.lifecycle
+            config,
+            lifecycle=self.lifecycle,
+            store_provider=self.get_shared_store,
         )
         # ``None`` disables watching outright (headless callers and tests);
         # real callers pass ``default_watcher_factory``.
@@ -69,16 +73,49 @@ class ApplicationService:
         self._watcher: WatcherHandle | None = None
         self._watcher_lock = threading.RLock()
 
+    # -- shared store & warm-up --------------------------------------------
+
+    def set_shared_store(self, store: object | None) -> None:
+        """Register the verified VectorStore so setup/indexing/search share one load."""
+        with self._store_lock:
+            self._shared_store = store
+
+    def get_shared_store(self) -> object | None:
+        with self._store_lock:
+            return self._shared_store
+
+    def warmup_search(self) -> None:
+        """Run a single warm semantic query so HNSW pages & kernels are resident."""
+        from haydar.search.store import VectorStore
+
+        with self._store_lock:
+            store = self._shared_store
+        if store is None:
+            store = VectorStore(self.config, allow_download=False)
+            self.set_shared_store(store)
+        query = getattr(store, "query", None)
+        if callable(query):
+            query("haydar warm up", n_results=1)
+        else:
+            probe = getattr(store, "embed_probe", None)
+            if callable(probe):
+                probe("haydar warm up")
+
     # -- readiness ---------------------------------------------------------
 
     @property
     def needs_onboarding(self) -> bool:
-        """Whether the user must be shown setup before search can open.
+        """Whether the user must stay in setup before search opens.
 
-        A migrated legacy install answers ``False`` here, so an existing user is
-        never sent back through onboarding on upgrade.
+        Per the strict onboarding gate, search opens only once prerequisites
+        are ready *and* the initial index is complete. Migrated legacy
+        installs (``search_ready=True``, ``initial_index_state="complete"``)
+        still bypass onboarding completely.
         """
-        return not self.config.search_ready
+        return (
+            not self.config.search_ready
+            or self.config.initial_index_state != "complete"
+        )
 
     def prepare_search(
         self,
@@ -87,9 +124,13 @@ class ApplicationService:
         cancel_event: threading.Event | None = None,
     ) -> HaydarConfig:
         """Provision search prerequisites. Returns once readiness is persisted."""
-        return self.setup.prepare_search(
+        result = self.setup.prepare_search(
             progress_callback=progress_callback, cancel_event=cancel_event
         )
+        last_store = getattr(self.setup, "last_store", None)
+        if last_store is not None:
+            self.set_shared_store(last_store)
+        return result
 
     # -- indexing ----------------------------------------------------------
 

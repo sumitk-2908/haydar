@@ -56,10 +56,25 @@ if (-not $Yes) {
 }
 
 try {
-    # Remove only known release assets; leave unrelated user files in the folder.
-    if ($installDir) {
+    if ($installDir -and (Test-Path -LiteralPath $installDir -PathType Container)) {
+        # Prefer Inno Setup's registered uninstaller when present.
+        $innoUnins = Join-Path $installDir "unins000.exe"
+        if (Test-Path -LiteralPath $innoUnins -PathType Leaf) {
+            Write-Host "Running Inno Setup uninstaller..." -ForegroundColor Cyan
+            $proc = Start-Process -FilePath $innoUnins -ArgumentList @("/VERYSILENT", "/NORESTART") -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { Write-Warning "Uninstaller exited with code $($proc.ExitCode)." }
+        }
+        # Clean up known flat assets and PyInstaller onedir _internal/ folder.
         foreach ($asset in @("haydar.exe", "haydar-cli.exe", "haydar.exe.sha256", "haydar-cli.exe.sha256")) {
             Remove-KnownAsset (Join-Path $installDir $asset) $asset
+        }
+        $internalDir = Join-Path $installDir "_internal"
+        if (Test-Path -LiteralPath $internalDir -PathType Container) {
+            $internalItem = Get-Item -LiteralPath $internalDir -Force
+            if (-not ($internalItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Remove-Item -LiteralPath $internalDir -Recurse -Force -ErrorAction Stop
+                Write-Host "Removed runtime folder: $internalDir" -ForegroundColor Green
+            }
         }
         if (Test-Path -LiteralPath $installDir -PathType Container) {
             $remaining = Get-ChildItem -LiteralPath $installDir -Force
@@ -76,7 +91,6 @@ try {
         } else { Write-Warning "Unsafe startup path; skipped: $autostartFile" }
     }
 
-    # Preserve blank and unrelated PATH entries exactly as written.
     try {
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
         if ($null -ne $userPath -and $installDir) {

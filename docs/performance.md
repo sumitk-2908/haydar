@@ -27,14 +27,14 @@ Record these values with every published run:
 
 | Property | Value |
 |----------|-------|
-| Haydar version/commit | Pending real-hardware run |
-| Windows version | Pending real-hardware run |
-| Python version | Pending real-hardware run |
-| CPU | Pending real-hardware run |
-| Installed RAM | Pending real-hardware run |
-| GPU used | No, unless explicitly recorded otherwise |
-| Embedding model | `all-MiniLM-L6-v2` unless explicitly changed |
-| Power mode and background workload | Pending real-hardware run |
+| Haydar version/commit | `0.8.0` (`381ecc0`) |
+| Windows version | `Windows-11-10.0.26300-SP0` |
+| Python version | `3.12.10` |
+| CPU | `Intel64 Family 6 Model 186 Stepping 2, GenuineIntel` (12 logical CPUs) |
+| Installed RAM | `15.6 GB` |
+| GPU used | No (CPU only) |
+| Embedding model | `all-MiniLM-L6-v2` |
+| Power mode and background workload | Phase 0 isolated-subprocess sweep (note: hybrid P/E-core clock variance observed between ~7.4 s and ~24 s model load) |
 
 Use a fixed, representative and non-sensitive corpus. Record its file-type mix,
 total bytes, and the exact query file. Do not compare runs made from different
@@ -85,11 +85,33 @@ retain the JSON as release evidence.
 
 ## Indexing results
 
-These tables remain pending until the controlled W3-2 real-hardware run is
-performed. Historical mocked-store values were removed because they did not
-record the required corpus or machine and could not substantiate product claims.
+Phase 0 empirical baseline measured on this machine (`Intel64 Family 6 Model 186 Stepping 2`, 12 logical CPUs, 15.6 GB RAM, Python 3.12.10, CPU only, `all-MiniLM-L6-v2`). Each configuration ran in its own isolated subprocess so ChromaDB HNSW mmaps and cold-start RSS did not contaminate subsequent runs.
+
+### Phase 0 batch-size sweep (real store, 200 synthetic docs, ~1.6 KB avg, 223 chunks, 8 workers)
+
+| Batch size | Model load (s) | Index wall time (s) | Chunks/s | Peak RSS (MB) | Cold (ms) | Warm median (ms) | Warm p95 (ms) |
+|------------|----------------|---------------------|----------|---------------|-----------|------------------|---------------|
+| 64 | 7.63 | 6.68 | 33.4 | 825.6 | 22.7 | 13.5 | 17.2 |
+| 128 | 7.43 | 6.54 | 34.1 | 830.3 | 23.0 | 14.2 | 16.7 |
+| 256 | 7.23 | 6.58 | 33.9 | 819.4 | 38.6 | 13.8 | 23.9 |
+| 512 | 22.07* | 24.53* | 9.1* | 776.6 | 72.0* | 49.8* | 84.4* |
+| 1000 | 24.30* | 24.97* | 8.9* | 781.9 | 77.2* | 47.2* | 85.0* |
+
+*\*Power/hybrid P/E-core clock throttling shifted mid-sweep (visible in `model_load_s` jumping from ~7.4 s to ~22–24 s).*
+
+### Phase 0 worker-count sweep (mocked store, 1,000 synthetic docs, 1,092 chunks, batch size 128)
+
+| Workers | Wall time (s) | Files/min | Peak RSS (MB) |
+|---------|---------------|-----------|---------------|
+| 4 | 4.82 | 12,448 | 179.8 |
+| 8 | 4.96 | 12,101 | 257.4 |
+| 16 (`min(32, cpu+4)`) | 6.27 | 9,569 | 393.9 |
+
+**Chosen Phase 0 defaults:** ramp embedding batches `64 → 128 → 256` (steady-state cap `256`, no throughput gain at `1000` and faster first commits/ETA) and cap extraction workers at `min(4, max(1, os.cpu_count() or 1))` (fastest extraction and ~214 MB lower peak RSS than 16 threads).
 
 ### Mocked pipeline, 10,000 files
+
+The 1,000-file default-generator (`~256 KB` random text, 76,824 chunks) probe measured `50.19 s`, `481.9 MB` peak RSS, `19.9 files/s`, `4.96 MB/s` (`batch_size=128`, 1 repeat). The full 10,000-file 3-repeat matrix remains pending.
 
 | Batch size | Median wall time (s) | Peak RSS (MB) | Files/s | MB/s |
 |------------|----------------------|---------------|---------|------|
@@ -103,7 +125,7 @@ record the required corpus or machine and could not substantiate product claims.
 
 | Corpus | Median wall time (s) | Files/min | Peak RSS (MB) | Index size (MB) |
 |--------|----------------------|-----------|---------------|-----------------|
-| 1,000 files | Pending | Pending | Pending | Pending |
+| 1,000 realistic docs (1.5 KB avg, 1,092 chunks, 1 run) | 87.39 | 686.6 | 843.0 | 18.84 |
 | 5,000 files | Pending | Pending | Pending | Pending |
 | 10,000 files | Pending | Pending | Pending | Pending |
 
@@ -116,7 +138,7 @@ debounce time and fails the run if any benchmark query returns no result.
 
 | Corpus | Cold first result (ms) | Warm median (ms) | Warm p95 (ms) | Idle search RSS (MB) | Queries |
 |--------|-------------------------|------------------|---------------|----------------------|---------|
-| 1,000 files | Pending | Pending | Pending | Pending | Pending query file |
+| 1,000 realistic docs (1,092 chunks, 1 run) | 20.9 | 13.2 | 17.0 | 649.9 | `DEFAULT_QUERIES` (5 cycled to 31) |
 | 5,000 files | Pending | Pending | Pending | Pending | Pending query file |
 | 10,000 files | Pending | Pending | Pending | Pending | Pending query file |
 

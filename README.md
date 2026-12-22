@@ -31,20 +31,17 @@ configuration file, no separate install step.
 
 ## What happens on first launch
 
-- **Your Documents folder is selected.** Nothing else is indexed until you say
-  so. Desktop, Downloads, whole drives, and network shares are opt-in, and
-  Haydar checks their size and warns you before adding one.
-- **Search opens as soon as it works**, not when indexing finishes. Preparing
-  search means downloading the embedding model (about 80 MB, once) and getting
-  keyword search ready — usually well under a minute.
-- **Results improve while you use it.** Indexing continues in the background and
-  every batch of files becomes searchable the moment it is saved. A partial
-  index is a working index. The search window opens **before indexing
-  completes**, and covers everything committed so far.
-- **You stay in control.** Pause or cancel indexing at any time; search keeps
-  working over whatever is already indexed. If it fails, or your PC restarts
-  mid-index, Haydar resumes from where it stopped and never re-does finished
-  work.
+- **Your Documents folder is selected by default.** Desktop and Downloads are
+  optional one-click checkboxes (plus **+ Add folder**), and Haydar checks
+  folder size and warns you before adding a huge location.
+- **One-time animated setup completes before search opens.** Haydar prepares
+  keyword search, downloads the embedding model (about 80 MB, once, with live
+  MB and percentage progress), indexes your chosen folders, and warms up the
+  search engine so the floating window opens warm and instant.
+- **You stay in control.** Choose **Pause & Exit** at any time during setup;
+  every committed batch is saved safely and you can click **Resume Setup** on
+  the next launch without redoing finished work. After setup completes, the file
+  watcher keeps your index current in the background.
 
 ## Installation
 

@@ -11,6 +11,8 @@ cache stay behind it, so the backend remains replaceable without touching Qt.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from haydar.indexer.engine import (
     IndexSnapshot,
     JobKind,
@@ -18,7 +20,47 @@ from haydar.indexer.engine import (
     JobPhase,
 )
 
-__all__ = ["IndexSnapshot", "JobKind", "JobOutcome", "JobPhase", "describe"]
+__all__ = [
+    "IndexSnapshot",
+    "IndexSummary",
+    "JobKind",
+    "JobOutcome",
+    "JobPhase",
+    "deferred_message",
+    "describe",
+    "get_index_summary",
+]
+
+
+@dataclass(frozen=True)
+class IndexSummary:
+    """Lightweight read-only index summary safe to consume from ``ui/``."""
+
+    indexed_file_count: int = 0
+    is_indexing: bool = False
+
+
+def get_index_summary(*, is_indexing: bool = False) -> IndexSummary:
+    """Return the cached indexed file count without exposing ``indexer/`` to UI."""
+    import sqlite3
+
+    from haydar.config import DB_DIR
+
+    db_path = DB_DIR / "haydar_cache.db"
+    if not db_path.is_file():
+        return IndexSummary(indexed_file_count=0, is_indexing=is_indexing)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM file_cache WHERE disposition IN ('indexed', 'empty')"
+            ).fetchone()
+            count = int(row[0]) if row else 0
+        finally:
+            conn.close()
+    except Exception:
+        count = 0
+    return IndexSummary(indexed_file_count=count, is_indexing=is_indexing)
 
 
 # User-facing copy for each state. Kept here rather than in the widget so the

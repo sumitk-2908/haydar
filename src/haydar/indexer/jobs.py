@@ -66,12 +66,12 @@ class IndexJobCoordinator:
         *,
         engine_factory: EngineFactory | None = None,
         lifecycle: IndexLifecycle | None = None,
+        store_provider: Callable[[], object | None] | None = None,
     ) -> None:
         self.config = config
         self.lifecycle = lifecycle or IndexLifecycle(config)
-        self._engine_factory = engine_factory or (
-            lambda cfg: IndexingEngine(cfg, allow_download=False)
-        )
+        self._store_provider = store_provider
+        self._engine_factory = engine_factory or self._default_engine_factory
         self._subscribers: list[IndexEventCallback] = []
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
@@ -84,6 +84,10 @@ class IndexJobCoordinator:
         self._terminal = threading.Event()
         self._terminal.set()
         self._retried_this_launch = False
+
+    def _default_engine_factory(self, cfg: HaydarConfig) -> IndexingEngine:
+        store = self._store_provider() if self._store_provider is not None else None
+        return IndexingEngine(cfg, allow_download=False, store=store)  # type: ignore[arg-type]
 
     # -- subscription ------------------------------------------------------
 

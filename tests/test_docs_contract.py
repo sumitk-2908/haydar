@@ -82,8 +82,8 @@ def test_the_readme_leads_with_downloading_and_launching_the_app():
     "promise",
     [
         "Documents",          # first run defaults to Documents only
-        "before indexing",    # search opens before indexing completes
-        "background",         # indexing continues in the background
+        "completes before search",  # strict setup-before-search gate (Locked Decision #1)
+        "background",         # watcher keeps the index current in the background
     ],
 )
 def test_the_readme_states_the_first_run_contract(promise):

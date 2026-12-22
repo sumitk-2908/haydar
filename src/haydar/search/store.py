@@ -4,12 +4,16 @@ ChromaDB vector store wrapper for Haydar.
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import suppress
-
-import chromadb
-from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+from typing import Any
 
 from haydar.config import DB_DIR, MODELS_DIR, HaydarConfig
+
+# Populated lazily inside VectorStore.__init__ so importing this module never
+# pays ChromaDB/PyTorch import cost, while remaining patchable in unit tests.
+chromadb: Any = None
+SentenceTransformerEmbeddingFunction: Any = None
 
 
 def _model_cache_name(model_name: str) -> str:
@@ -57,6 +61,7 @@ class VectorStore:
         self, config: HaydarConfig, allow_download: bool = True
     ) -> None:
         self.config = config
+        self._embed_lock = threading.RLock()
 
         # Ensure sentence-transformers caches models in our directory. Done here
         # (not at import time) so importing this module has no global side effects.
@@ -73,6 +78,20 @@ class VectorStore:
                 f"The embedding model '{config.embedding_model}' was not found locally.",
                 hint="Run `haydar-cli.exe init` to download the configured model.",
             )
+
+        # Heavy AI/DB libraries are imported lazily here so launching the Qt
+        # onboarding or search window never pays ChromaDB/PyTorch import cost.
+        global chromadb, SentenceTransformerEmbeddingFunction
+        if chromadb is None:
+            import chromadb as _chromadb
+
+            chromadb = _chromadb
+        if SentenceTransformerEmbeddingFunction is None:
+            from chromadb.utils.embedding_functions import (
+                SentenceTransformerEmbeddingFunction as _SentenceTransformerEF,
+            )
+
+            SentenceTransformerEmbeddingFunction = _SentenceTransformerEF
 
         try:
             self.client = chromadb.PersistentClient(path=str(DB_DIR))
@@ -113,7 +132,8 @@ class VectorStore:
         then fail on first use. Setup calls this so that failure surfaces during
         provisioning rather than on the user's first search.
         """
-        vectors = self.embedding_function([text])
+        with self._embed_lock:
+            vectors = self.embedding_function([text])
         if not vectors or len(vectors) != 1 or len(vectors[0]) == 0:
             raise VectorStoreError(
                 f"The embedding model '{self.config.embedding_model}' returned no "
@@ -138,11 +158,12 @@ class VectorStore:
         """Add documents to the collection."""
         if not ids:
             return
-        self.collection.upsert(
-            ids=ids,
-            documents=documents,
-            metadatas=metadatas
-        )
+        with self._embed_lock:
+            self.collection.upsert(
+                ids=ids,
+                documents=documents,
+                metadatas=metadatas
+            )
 
     def delete_by_filepath(self, filepath: str) -> None:
         """Delete all chunks belonging to a specific file path."""
@@ -172,21 +193,23 @@ class VectorStore:
 
     def query(self, query_text: str, n_results: int = 10) -> list[dict]:
         """Semantic search."""
-        results = self.collection.query(
-            query_texts=[query_text],
-            n_results=n_results,
-            include=["documents", "metadatas", "distances"]
-        )
+        with self._embed_lock:
+            results = self.collection.query(
+                query_texts=[query_text],
+                n_results=n_results,
+                include=["documents", "metadatas", "distances"]
+            )
         return self._format_query_results(results)
 
     def query_with_filter(self, query_text: str, where_document: dict | None = None, n_results: int = 10) -> list[dict]:
         """Search with optional document content filter."""
-        results = self.collection.query(
-            query_texts=[query_text],
-            n_results=n_results,
-            where_document=where_document,
-            include=["documents", "metadatas", "distances"]
-        )
+        with self._embed_lock:
+            results = self.collection.query(
+                query_texts=[query_text],
+                n_results=n_results,
+                where_document=where_document,
+                include=["documents", "metadatas", "distances"]
+            )
         return self._format_query_results(results)
 
     def _format_query_results(self, results: dict) -> list[dict]:

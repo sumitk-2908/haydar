@@ -6,23 +6,21 @@ Download `haydar.exe` from the [latest release](https://github.com/sumitk-2908/h
 
 There is no setup command. Haydar prepares itself on first launch:
 
-- It selects your **Documents** folder to index. Nothing else is added without your approval.
-- It downloads the embedding model (about 80 MB, once) and prepares keyword search.
-- The search window opens as soon as search works — you do not wait for indexing.
+- It selects your **Documents** folder by default. **Desktop**, **Downloads**, and custom folders are opt-in inside the setup window.
+- It downloads the embedding model (about 80 MB, once, with live progress) and prepares keyword search.
+- It indexes your chosen folders and warms up the search engine once, then opens the search window ready for sub-second queries.
 
-!!! tip "Add more folders"
-    Open **Settings** to add folders. Large locations such as Desktop, Downloads, whole drives, and network shares are size-checked first, and Haydar warns you before adding one that would take a long time to index.
+!!! tip "Add more folders later"
+    Open **Settings** to add or remove folders at any time. Saving folder changes triggers indexing automatically.
 
-## 2. Search While It Indexes
+## 2. Pause & Resume Anytime
 
-Indexing continues in the background after the window opens. This is normal, and search is fully usable throughout:
+First-time setup runs inside a single animated window:
 
-- Each batch of files becomes searchable the moment it is saved, so results improve as you work.
-- The status band shows progress and offers **Pause** and **Cancel** at any time.
-- Paused or cancelled, everything already indexed stays searchable. **Resume** picks up where it stopped.
-- If indexing fails, or Windows restarts mid-index, Haydar recovers on the next launch and keeps the work it had committed. Finished files are not indexed twice.
-
-When the initial crawl finishes, the band reports completion and collapses. From then on the file watcher keeps the index current automatically.
+- Live MB/percentage progress during model download and honest ETA once indexing commits two or more batches.
+- Click **Pause & Exit** at any time during indexing; saved work is preserved on disk.
+- On the next launch, click **Resume Setup** to pick up where you left off without redoing finished files.
+- After setup finishes, the file watcher keeps the index current in the background.
 
 ## 3. Open the Floating Search
 

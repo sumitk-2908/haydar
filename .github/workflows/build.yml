@@ -71,23 +71,30 @@ jobs:
           if (Test-Path requirements-lock.txt) { pip install -r requirements-lock.txt }
           pip install -e .[ocr]
           pip install pyinstaller
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
       - name: Fetch ripgrep (verified, bundled into EXE)
         run: python scripts/pull-rg.py
-      - name: Build EXEs
+      - name: Build onedir package
         run: pyinstaller haydar.spec
+      - name: Build Windows installer and zip archive
+        run: |
+          $version = python -c "import haydar; print(haydar.__version__)"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" installer\haydar.iss
+          Compress-Archive -Path "dist/haydar/*" -DestinationPath "dist/haydar-win-x64.zip" -Force
       - name: Generate checksums
         run: |
-          foreach ($name in @('haydar.exe', 'haydar-cli.exe')) {
+          foreach ($name in @('Haydar-Setup-x64.exe', 'haydar-win-x64.zip')) {
             $hash = (Get-FileHash -Path "dist/$name" -Algorithm SHA256).Hash
             "$hash  $name" | Out-File -Encoding ascii "dist/$name.sha256"
           }
       - name: Smoke-test built CLIs and release assets
         run: |
-          & dist/haydar-cli.exe --version
-          $ocrOutput = & dist/haydar-cli.exe ocr-status 2>&1
+          & dist/haydar/haydar-cli.exe --version
+          $ocrOutput = & dist/haydar/haydar-cli.exe ocr-status 2>&1
           $ocrOutput | Out-Host
           if ($ocrOutput -match "Python OCR adapter is not installed") { throw "Packaged CLI is missing pytesseract" }
-          foreach ($asset in @('haydar.exe', 'haydar.exe.sha256', 'haydar-cli.exe', 'haydar-cli.exe.sha256')) {
+          foreach ($asset in @('Haydar-Setup-x64.exe', 'Haydar-Setup-x64.exe.sha256', 'haydar-win-x64.zip', 'haydar-win-x64.zip.sha256')) {
             if (-not (Test-Path -LiteralPath "dist/$asset" -PathType Leaf)) { throw "Missing release asset: $asset" }
           }
           foreach ($script in @('install.ps1', 'uninstall.ps1', 'verify.ps1', 'THIRD_PARTY_NOTICES.md')) {
@@ -104,15 +111,15 @@ jobs:
       # probe runs it against a throwaway profile and fails the build on any
       # defect it reports.
       - name: Probe packaged GUI startup (isolated profile)
-        run: python scripts/packaged_startup_probe.py --exe dist/haydar.exe
+        run: python scripts/packaged_startup_probe.py --exe dist/haydar/haydar.exe
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/haydar.exe
-            dist/haydar.exe.sha256
-            dist/haydar-cli.exe
-            dist/haydar-cli.exe.sha256
+            dist/Haydar-Setup-x64.exe
+            dist/Haydar-Setup-x64.exe.sha256
+            dist/haydar-win-x64.zip
+            dist/haydar-win-x64.zip.sha256
             install.ps1
             uninstall.ps1
             verify.ps1

@@ -67,9 +67,9 @@ def _parse_rg_line(line: str) -> "SearchResult | None":
 
 
 class HybridSearch:
-    def __init__(self, config: HaydarConfig):
+    def __init__(self, config: HaydarConfig, *, store: VectorStore | None = None):
         self.config = config
-        self._store: VectorStore | None = None
+        self._store: VectorStore | None = store
 
     @property
     def store(self) -> VectorStore:
@@ -101,6 +101,11 @@ class HybridSearch:
                 yield self._merge_and_format([], semantic_results, query, limit)
             except Exception as e:
                 logger.error("Semantic search failed: %s", e, extra=log_extra)
+                if worker is not None and hasattr(worker, "error_occurred"):
+                    hint = getattr(e, "hint", None)
+                    msg = f"{e}\n{hint}" if hint else str(e)
+                    worker.error_occurred.emit(msg)
+                    return
                 yield []
         elif mode == "keyword":
             yield from self._stream_ripgrep(query, limit, cancel_event, worker, log_extra)

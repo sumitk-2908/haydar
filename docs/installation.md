@@ -11,11 +11,11 @@
 
 Download the latest release from the [GitHub Releases page](https://github.com/sumitk-2908/haydar/releases/latest):
 
-- **`haydar.exe`** — the Haydar application. This is the download for normal use.
-- `haydar-cli.exe` — optional command-line interface for automation and scripting.
-- Matching `.sha256` files — SHA-256 checksums for both executables.
+- **`Haydar-Setup-x64.exe`** — the per-user Windows installer (no admin required). Installs to `%LOCALAPPDATA%\Haydar\` with both `haydar.exe` and the optional co-located `haydar-cli.exe` sharing one fast `onedir` runtime (eliminating repeated self-extraction delays on launch).
+- `haydar-win-x64.zip` — portable archive containing the same `onedir` folder if you prefer not to run the installer.
+- Matching `.sha256` files — SHA-256 checksums for both release assets.
 
-Verify the download, then run `haydar.exe`. It performs first-run setup itself: nothing needs to be installed, and the command line is never required.
+Verify the download, then run `Haydar-Setup-x64.exe` (or extract the zip and run `haydar.exe`). It performs first-run setup itself: nothing needs to be installed, and the command line is never required.
 
 ```powershell
 .\verify.ps1                          # verifies .\haydar.exe

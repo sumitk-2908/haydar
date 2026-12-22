@@ -1021,16 +1021,24 @@ def get_install_instructions() -> str:
     )
     if not _any_asset_is_reviewed():
         return (
-            "Image text search needs a text recognition engine, and Haydar "
-            "cannot install one for you in this build.\n\n"
-            "Install Tesseract OCR for Windows (version 4 or newer, including "
-            "English language data) using the installer linked from the "
-            "Tesseract project's own documentation, keeping the default "
-            "location. That is the only thing you need; Haydar includes "
-            "everything else.\n\n"
-            "Restart Haydar afterwards and it finds the engine on its own. "
-            "Images found before then are remembered and are added to search "
-            "without a reindex.\n\n" + privacy
+            "Image text search needs Tesseract OCR (version 4 or newer). "
+            "Follow these steps to enable it:\n\n"
+            "Step 1 — Download the Windows installer\n"
+            "Open the Tesseract project's official installation guide:\n"
+            "https://tesseract-ocr.github.io/tessdoc/Installation.html\n"
+            "Select the Windows installer linked from that page.\n\n"
+            "Step 2 — Install with default options\n"
+            "Run the installer, keep the default folder "
+            "(C:\\Program Files\\Tesseract-OCR), and make sure English "
+            "language data is checked. Haydar includes everything else.\n\n"
+            "Step 3 — Verify in PowerShell\n"
+            "Run this command to confirm Tesseract is installed:\n"
+            "\"C:\\Program Files\\Tesseract-OCR\\tesseract.exe\" --version\n"
+            "Expected output: tesseract v4.x or v5.x (or newer).\n\n"
+            "Step 4 — Restart Haydar\n"
+            "Quit Haydar from the system tray and launch it again. "
+            "Haydar detects Tesseract automatically, and previously skipped "
+            "images are added to search without a reindex.\n\n" + privacy
         )
     return (
         "Image text search needs Haydar's text recognition engine.\n\n"

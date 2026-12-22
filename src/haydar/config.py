@@ -116,23 +116,14 @@ class ConfigFormatError(Exception):
 
 
 
-def get_documents_folder() -> Path | None:
-    """Resolve the user's Documents known folder, or ``None`` if unavailable.
-
-    On Windows the localized known folder is resolved through ``SHGetKnownFolderPath``
-    so a non-English install (Documenti, Dokumente, 文档) is found correctly. The
-    English ``~/Documents`` name is only a fallback, and a redirected Documents
-    folder on another drive is honoured by the known-folder path.
-    """
+def _resolve_known_folder(guid_hex: str, fallback_name: str) -> Path | None:
+    """Resolve a Windows known folder via ``SHGetKnownFolderPath`` with fallback."""
     if os.name == "nt":
         try:
             import ctypes
             import ctypes.wintypes
 
-            # FOLDERID_Documents {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
-            folder_id = ctypes.create_string_buffer(
-                bytes.fromhex("d09ad3fd8f23af46adb46c85480369c7")
-            )
+            folder_id = ctypes.create_string_buffer(bytes.fromhex(guid_hex))
             buffer = ctypes.c_wchar_p()
             result = ctypes.windll.shell32.SHGetKnownFolderPath(
                 ctypes.byref(folder_id), 0, None, ctypes.byref(buffer)
@@ -145,12 +136,38 @@ def get_documents_folder() -> Path | None:
             finally:
                 ctypes.windll.ole32.CoTaskMemFree(buffer)
         except Exception:
-            # A missing API or a COM failure is not fatal; fall through to the
-            # conventional name below so setup can still offer something.
-            logger.debug("Could not resolve the Documents known folder", exc_info=True)
+            logger.debug("Could not resolve known folder %s", fallback_name, exc_info=True)
 
-    fallback = Path.home() / "Documents"
+    fallback = Path.home() / fallback_name
     return fallback if fallback.is_dir() else None
+
+
+def get_documents_folder() -> Path | None:
+    """Resolve the user's Documents known folder, or ``None`` if unavailable.
+
+    On Windows the localized known folder is resolved through ``SHGetKnownFolderPath``
+    so a non-English install (Documenti, Dokumente, 文档) is found correctly. The
+    English ``~/Documents`` name is only a fallback, and a redirected Documents
+    folder on another drive is honoured by the known-folder path.
+    """
+    # FOLDERID_Documents {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+    return _resolve_known_folder("d09ad3fd8f23af46adb46c85480369c7", "Documents")
+
+
+def get_optional_default_folders() -> list[tuple[str, Path]]:
+    """Return optional user folders (Desktop, Downloads) for onboarding opt-in."""
+    candidates = [
+        # FOLDERID_Desktop {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+        ("Desktop", "3accbfb42cdb4c42b0297fe99a87c641"),
+        # FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
+        ("Downloads", "90e24d373f126545916439c4925e467b"),
+    ]
+    resolved: list[tuple[str, Path]] = []
+    for label, guid_hex in candidates:
+        path = _resolve_known_folder(guid_hex, label)
+        if path is not None:
+            resolved.append((label, path))
+    return resolved
 
 
 def _default_folders() -> list[str]:
@@ -285,7 +302,7 @@ class HaydarConfig:
     chunk_overlap: int = 50
 
     # Batching settings for embedding
-    embedding_batch_size: int = 1000
+    embedding_batch_size: int = 256
 
     # Hotkey
     hotkey: str = "<ctrl>+<space>"  # pynput format
@@ -293,7 +310,11 @@ class HaydarConfig:
     # Watcher
     watcher_debounce_seconds: float = 0.5
 
+    # UI search typing debounce (decoupled from filesystem watcher debounce)
+    search_debounce_ms: int = 180
+
     results_limit: int = 10
+    default_search_mode: str = "semantic"  # "semantic" | "keyword"
     window_opacity: int = 92        # percent, 50–100
     always_on_top: bool = True
     last_update_check: float = 0.0
@@ -335,6 +356,8 @@ class HaydarConfig:
             self.initial_index_state = "not_started"
         if self.initial_index_pause_reason not in PAUSE_REASONS:
             self.initial_index_pause_reason = ""
+        if self.default_search_mode not in ("semantic", "keyword"):
+            self.default_search_mode = "semantic"
         # A persisted ``running`` value is deliberately preserved here. Recovery
         # to ``paused`` is an auditable transition performed by
         # ``haydar.lifecycle.IndexLifecycle.recover_interrupted_run()``, not a

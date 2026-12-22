@@ -65,20 +65,18 @@ jobs:
           pip install pyinstaller
       - name: Fetch ripgrep (verified, bundled into EXE)
         run: python scripts/pull-rg.py
-      - name: Build EXEs
+      - name: Build onedir package
         run: pyinstaller haydar.spec
       - name: Verify packaged OCR adapter
         run: |
-          $output = & dist/haydar-cli.exe ocr-status 2>&1
+          $output = & dist/haydar/haydar-cli.exe ocr-status 2>&1
           $output | Out-Host
           if ($output -match "Python OCR adapter is not installed") { throw "Packaged CLI is missing pytesseract" }
       - name: Upload EXE artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: haydar-exe
-          path: |
-            dist/haydar.exe
-            dist/haydar-cli.exe
+          name: haydar-onedir
+          path: dist/haydar/
           if-no-files-found: error
 
   nightly:

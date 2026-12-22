@@ -46,6 +46,25 @@ logger = logging.getLogger(__name__)
 # batch past what fits comfortably in memory.
 DEFAULT_MAX_BATCH_BYTES = 32 * 1024 * 1024
 
+# Phase 0 empirically selected schedule: ramp early commits for responsive
+# progress/ETA, settling at 256 chunks with no throughput loss vs 1000.
+RAMP_BATCH_SIZES = (64, 128, 256)
+
+# Phase 0 worker sweep showed 4 threads beat 8 and 16 in throughput while
+# cutting peak RSS by ~214 MB vs min(32, cpu+4) and keeping UI animations smooth.
+MAX_EXTRACTION_WORKERS = 4
+
+# Cap steady-state EXTRACTING snapshot emits (~6-7 Hz) so UI stays responsive.
+SNAPSHOT_THROTTLE_SECONDS = 0.15
+
+# Fast plain-text extensions visited before heavier PDF/DOCX/image files per directory.
+_FAST_TEXT_EXTENSIONS = frozenset({
+    ".txt", ".md", ".markdown", ".rst", ".csv", ".tsv", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".log", ".py", ".js", ".ts", ".tsx", ".jsx", ".html",
+    ".css", ".xml", ".sql", ".sh", ".ps1", ".bat", ".c", ".cpp", ".h", ".rs", ".go",
+    ".java", ".cs", ".rb", ".php",
+})
+
 # How long cancel waits for in-flight extraction before abandoning results.
 CANCEL_DRAIN_SECONDS = 5.0
 
@@ -217,10 +236,15 @@ class _LegacyCancelAdapter(JobControl):
 
 
 class IndexingEngine:
-    def __init__(self, config: HaydarConfig, allow_download: bool = False):
+    def __init__(
+        self,
+        config: HaydarConfig,
+        allow_download: bool = False,
+        store: VectorStore | None = None,
+    ):
         self.config = config
         self._allow_download = allow_download
-        self._store: VectorStore | None = None
+        self._store: VectorStore | None = store
         self.cache = FileCache()
 
     @property
@@ -365,7 +389,16 @@ class IndexingEngine:
                     if not is_excluded(Path(root) / d, self.config.excluded_patterns)
                 ]
 
-                for file in files:
+                # Light-first per-directory order keeps counts moving steadily
+                # without materializing the corpus.
+                files_sorted = sorted(
+                    files,
+                    key=lambda name: (
+                        0 if Path(name).suffix.lower() in _FAST_TEXT_EXTENSIONS else 1,
+                        name.lower(),
+                    ),
+                )
+                for file in files_sorted:
                     if control.should_stop:
                         flush_seen()
                         return
@@ -509,10 +542,27 @@ class IndexingEngine:
         # watcher writes stay distinguishable in the log.
         log = logging.LoggerAdapter(logger, {"run_id": snapshot.run_id})
 
+        last_emit_time = 0.0
+        last_emit_phase: JobPhase | None = None
+
         def emit(phase: JobPhase | None = None, *, committed: bool = False) -> None:
+            nonlocal last_emit_time, last_emit_phase
             if phase is not None:
                 snapshot.phase = phase
-            snapshot.elapsed_seconds = time.monotonic() - started
+            now = time.monotonic()
+            snapshot.elapsed_seconds = now - started
+            phase_changed = snapshot.phase is not last_emit_phase
+            is_terminal = snapshot.outcome is not None
+            if (
+                not committed
+                and not phase_changed
+                and not is_terminal
+                and snapshot.phase is JobPhase.EXTRACTING
+                and (now - last_emit_time) < SNAPSHOT_THROTTLE_SECONDS
+            ):
+                return
+            last_emit_time = now
+            last_emit_phase = snapshot.phase
             if on_snapshot is not None:
                 on_snapshot(snapshot)
             if committed and on_committed is not None:
@@ -532,7 +582,7 @@ class IndexingEngine:
             return snapshot
 
         batch = _Batch(self.config)
-        max_workers = min(32, (os.cpu_count() or 1) + 4)
+        max_workers = min(MAX_EXTRACTION_WORKERS, max(1, os.cpu_count() or 1))
         submission_window = max_workers * 4
         # A re-OCR must not be served from the content-keyed text cache: the
         # bytes are unchanged, but the engine reading them is not.
@@ -1069,11 +1119,12 @@ class _Payload:
 
 
 class _Batch:
-    """Accumulates one flush worth of work, bounded by both chunks and bytes."""
+    """Accumulates one flush worth of work, bounded by ramping chunks and bytes."""
 
     def __init__(self, config: HaydarConfig) -> None:
         self.config = config
-        self.max_chunks = max(1, config.embedding_batch_size)
+        self.target_max_chunks = max(1, config.embedding_batch_size)
+        self.committed_batches = 0
         self.max_bytes = getattr(
             config, "embedding_batch_max_bytes", DEFAULT_MAX_BATCH_BYTES
         )
@@ -1085,6 +1136,13 @@ class _Batch:
         self.indexed_files = 0
         self.text_bytes = 0
         self._batch_bytes = 0
+
+    @property
+    def max_chunks(self) -> int:
+        ramp = RAMP_BATCH_SIZES[
+            min(self.committed_batches, len(RAMP_BATCH_SIZES) - 1)
+        ]
+        return min(self.target_max_chunks, ramp)
 
     @property
     def pending(self) -> bool:
@@ -1153,6 +1211,7 @@ class _Batch:
             indexed_files=self.indexed_files,
             text_bytes=self.text_bytes,
         )
+        had_chunks = bool(self.ids)
         self.ids.clear()
         self.documents.clear()
         self.metadatas.clear()
@@ -1161,6 +1220,8 @@ class _Batch:
         self.indexed_files = 0
         self.text_bytes = 0
         self._batch_bytes = 0
+        if had_chunks:
+            self.committed_batches += 1
         return payload
 
 

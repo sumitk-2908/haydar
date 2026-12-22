@@ -316,7 +316,25 @@ def test_the_release_workflow_probes_the_packaged_gui():
     """§19 rejects packaging changes without a packaged-GUI startup test."""
     workflow = WORKFLOW.read_text(encoding="utf-8")
     assert "scripts/packaged_startup_probe.py" in workflow
-    assert "dist/haydar.exe" in workflow
+    assert "dist/haydar/haydar.exe" in workflow
+
+
+def test_the_spec_uses_onedir_collect_with_colocated_cli():
+    spec_text = SPEC.read_text(encoding="utf-8")
+    assert "COLLECT(" in spec_text
+    assert "exclude_binaries=True" in spec_text
+    assert "PySide6.QtNetwork" in spec_text
+    assert "MERGE(" in spec_text
+
+
+def test_inno_setup_script_installs_per_user_without_admin():
+    iss_path = REPO_ROOT / "installer" / "haydar.iss"
+    assert iss_path.is_file()
+    text = iss_path.read_text(encoding="utf-8")
+    assert "PrivilegesRequired=lowest" in text
+    assert r"DefaultDirName={localappdata}\Haydar" in text
+    assert r'Source: "..\dist\haydar\*";' in text
+    assert "OutputBaseFilename=Haydar-Setup-x64" in text
 
 
 def test_the_release_workflow_still_smoke_tests_the_cli_ocr_alias():
@@ -509,6 +527,12 @@ def test_the_spec_bundles_the_python_ocr_adapter_but_not_a_native_engine():
     assert "pytesseract" in spec
     assert "PIL" in spec
     assert "tesseract.exe" not in spec
+
+
+def test_the_spec_collects_kernels_data_for_transformers():
+    """``transformers`` imports ``kernels``, which reads ``python_depends.json``."""
+    spec = SPEC.read_text(encoding="utf-8")
+    assert '"kernels"' in spec
 
 
 # ── licensing notices ─────────────────────────────────────────────────────────

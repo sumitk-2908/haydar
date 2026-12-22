@@ -162,20 +162,30 @@ def test_settings_window_accessibility(qtbot, tmp_path):
 
 
 def test_wcag_palette_contrast_measurements():
-    from haydar.ui.theme import composite_rgba, contrast_ratio
+    from haydar.ui.theme import ThemeColors, contrast_ratio
 
-    background = (20, 20, 30)
-    audited = {
-        "primary": (255, 255, 255),
-        "secondary": (204, 204, 204),
-        "muted": (170, 170, 170),
-        "score": (153, 153, 153),
-        "semantic": (216, 180, 254),
-        "keyword": (110, 231, 183),
-        "error": (239, 68, 68),
-        "warning": composite_rgba((245, 158, 11), 0.9, background),
-        "status": composite_rgba((255, 255, 255), 0.7, background),
+    def _rgb(hex_str: str) -> tuple[int, int, int]:
+        h = hex_str.lstrip("#")
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+    surfaces = {
+        "page": _rgb(ThemeColors.BG_PAGE),
+        "card": _rgb(ThemeColors.BG_CARD),
+        "deep": _rgb(ThemeColors.BG_DEEP),
     }
-    ratios = {name: contrast_ratio(color, background) for name, color in audited.items()}
-    # All audited text includes small body/state copy and must meet 4.5:1.
-    assert all(ratio >= 4.5 for ratio in ratios.values()), ratios
+    fg_tokens = {
+        "primary": _rgb(ThemeColors.TEXT_PRIMARY),
+        "secondary": _rgb(ThemeColors.TEXT_SECONDARY),
+        "muted": _rgb(ThemeColors.TEXT_MUTED),
+        "accent_ink": _rgb(ThemeColors.ACCENT_INK),
+        "keyword_ink": _rgb(ThemeColors.KEYWORD_INK),
+        "error": _rgb(ThemeColors.ERROR),
+        "warning": _rgb(ThemeColors.WARNING),
+    }
+    for surface_name, bg in surfaces.items():
+        for fg_name, fg in fg_tokens.items():
+            ratio = contrast_ratio(fg, bg)
+            assert ratio >= 4.5, f"{fg_name} on {surface_name} = {ratio:.2f}:1 (< 4.5:1)"
+
+    # Dark ink primary button text contrast must strongly exceed AA.
+    assert contrast_ratio(_rgb(ThemeColors.PRIMARY_INK), _rgb(ThemeColors.PRIMARY_FILL)) >= 12.0

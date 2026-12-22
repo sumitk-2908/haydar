@@ -104,7 +104,7 @@ def test_settings_integration(qtbot, tmp_haydar, config, monkeypatch):
     qtbot.addWidget(settings_window)
 
     # Verify the gear button is layout-owned and remains part of the search row.
-    assert window.settings_btn.text() == "⚙"
+    assert not window.settings_btn.icon().isNull()
     assert window.settings_btn.parentWidget() is window.container
     search_layout = window.settings_btn.parentWidget().layout().itemAt(1).layout()
     assert search_layout.indexOf(window.settings_btn) >= 0
@@ -137,7 +137,7 @@ def test_staleness_banner_shows_and_dismisses(qtbot, tmp_haydar, config, monkeyp
         assert not window._staleness_banner.isHidden()
         assert window._staleness_label.text() == (
             "~7 files may be unindexed. "
-            "Run haydar watch to keep results current."
+            "Refresh index to keep results current."
         )
         assert window.height() == initial_height + 40
 

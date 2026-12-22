@@ -21,13 +21,18 @@ from PySide6.QtWidgets import (
 )
 
 import haydar
-from haydar.config import HaydarConfig
+from haydar.config import HaydarConfig, get_log_path
 from haydar.search.hybrid import HybridSearch, SearchResult
+from haydar.search.indexing_status import get_index_summary
 from haydar.search.staleness import estimate_unindexed_count
+from haydar.ui.components import KeycapBadge, StatusDot
 from haydar.ui.hotkey import HotkeyListener
+from haydar.ui.icons import icon_pixmap, mono_icon
 from haydar.ui.index_status import IndexStatusBand
+from haydar.ui.motion import MODAL_ENTER_MS, RISE_PX, animate_window_fade_in
 from haydar.ui.results import ResultsList
-from haydar.ui.theme import ThemeColors
+from haydar.ui.spinner import ShimmerProgressBar
+from haydar.ui.theme import ThemeColors, ThemeMetrics
 from haydar.updater import get_latest_version, get_release_url, is_newer
 
 
@@ -39,11 +44,11 @@ def _configure_qt_dpi_policy() -> None:
 
 
 class UpdateCheckWorker(QObject):
-    update_available = Signal(str)   # emits latest version string
+    update_available = Signal(str)
     checked = Signal(float)
     finished = Signal()
 
-    def __init__(self, config: HaydarConfig):
+    def __init__(self, config: HaydarConfig, *, store=None):
         super().__init__()
         self.config = config
 
@@ -64,19 +69,18 @@ class UpdateCheckWorker(QObject):
                 return
             if is_newer(latest, haydar.__version__):
                 self.update_available.emit(latest)
-            # Persist on the GUI thread so a background write cannot race with
-            # settings changes or overwrite newer in-memory configuration.
             self.checked.emit(time.time())
         except Exception:
             logging.getLogger(__name__).exception("Background update check failed")
         finally:
             self.finished.emit()
 
+
 class _StalenessWorker(QObject):
     result_ready = Signal(int)
     finished = Signal()
 
-    def __init__(self, config: HaydarConfig):
+    def __init__(self, config: HaydarConfig, *, store=None):
         super().__init__()
         self.config = config
 
@@ -92,6 +96,7 @@ class _StalenessWorker(QObject):
 
 class SearchWorker(QObject):
     finished = Signal(list)
+    results_ready = Signal(int, list)
     skipped_files = Signal(list)
     error_occurred = Signal(str)
 
@@ -100,6 +105,10 @@ class SearchWorker(QObject):
         self.search_engine = search_engine
         self.cancel_event = threading.Event()
         self.rg_process = None
+        self._request_id = 0
+
+    def set_request_id(self, request_id: int) -> None:
+        self._request_id = request_id
 
     def cancel(self):
         self.cancel_event.set()
@@ -110,51 +119,58 @@ class SearchWorker(QObject):
                     self.rg_process.stdout.close()
                 self.rg_process.wait(timeout=1.0)
             except Exception as e:
-                import logging
                 logging.getLogger(__name__).warning(f"Error killing ripgrep: {e}")
             self.rg_process = None
 
     def do_search(self, query: str, mode: str, limit: int):
+        req_id = self._request_id
         self.cancel_event.clear()
         if not query.strip():
+            self.results_ready.emit(req_id, [])
             self.finished.emit([])
             return
         try:
-            for results in self.search_engine.search_stream(query, limit=limit, mode=mode, cancel_event=self.cancel_event, worker=self):
-                if self.cancel_event.is_set():
+            for results in self.search_engine.search_stream(
+                query, limit=limit, mode=mode, cancel_event=self.cancel_event, worker=self
+            ):
+                if self.cancel_event.is_set() or req_id != self._request_id:
                     break
+                self.results_ready.emit(req_id, results)
                 self.finished.emit(results)
         except Exception as e:
-            if not self.cancel_event.is_set():
-                import logging
+            if not self.cancel_event.is_set() and req_id == self._request_id:
                 logging.getLogger(__name__).error(f"Search failed: {e}")
                 hint = getattr(e, "hint", None)
                 msg = f"{e}\n{hint}" if hint else str(e)
                 self.error_occurred.emit(msg)
+                self.results_ready.emit(req_id, [])
                 self.finished.emit([])
 
-class SearchWindow(QWidget):
-    """Floating search window using Qt logical pixels for all geometry.
 
-    Qt widget coordinates are device-independent (logical) pixels.  Native
-    Win32 DPI awareness is configured separately at process startup; widget
-    dimensions must not be multiplied by ``devicePixelRatio()``.
-    """
+class SearchWindow(QWidget):
+    """Floating Warm Cobalt Search Launcher matching docs/haydar-design-lab.html."""
 
     BASE_WIDTH = 700
     MIN_WIDTH = 320
-    BASE_EMPTY_HEIGHT = 110
+    BASE_EMPTY_HEIGHT = 276
     BASE_RESULTS_HEIGHT = 530
-    BASE_ERROR_HEIGHT = 160
+    BASE_ERROR_HEIGHT = 296
     SCREEN_MARGIN = 16
-    VERTICAL_OFFSET = 200
+    VERTICAL_OFFSET = 117
 
     search_requested = Signal(str, str, int)
     toggle_requested = Signal()
+    catch_up_requested = Signal()
+    folders_changed_requested = Signal(list)
 
-    def __init__(self, config: HaydarConfig):
+    def __init__(self, config: HaydarConfig, *, store=None):
         super().__init__()
         self.config = config
+        self._configured_folders = list(config.folders)
+        self._active_request_id = 0
+        self._is_indexing = False
+        self._had_results = False
+        self._force_cascade_next = True
         self.toggle_requested.connect(self.toggle)
         self._always_on_top = config.always_on_top
         self._hotkey_listener = None
@@ -162,8 +178,8 @@ class SearchWindow(QWidget):
         self._whatsnew_banner: QWidget | None = None
         self._staleness_thread: QThread | None = None
         self._staleness_worker: _StalenessWorker | None = None
+        self._entrance_anim = None
 
-        # Setup UI properties
         flags = Qt.FramelessWindowHint | Qt.Tool
         if self._always_on_top:
             flags |= Qt.WindowStaysOnTopHint
@@ -171,19 +187,17 @@ class SearchWindow(QWidget):
         self.setWindowTitle("Haydar — File Search")
         self.setWindowOpacity(self.config.window_opacity / 100.0)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        # A temporary fixed construction size is deliberately avoided. The
-        # layout establishes the initial size after all controls are present.
         self.resize(self.BASE_WIDTH, self.BASE_EMPTY_HEIGHT)
 
-        # Search engine & threading
-        self.search_mode = "semantic"  # default mode
+        default_mode = getattr(config, "default_search_mode", "semantic")
+        self.search_mode = default_mode if default_mode in ("semantic", "keyword") else "semantic"
         self.engine_error: str | None = None
         try:
-            self.search_engine = HybridSearch(self.config)
+            if store is not None:
+                self.search_engine = HybridSearch(self.config, store=store)
+            else:
+                self.search_engine = HybridSearch(self.config)
         except Exception as exc:
-            # A missing model or corrupt DB must not crash the Qt process.
-            # Keep the window alive and surface the error on first search.
-            import logging
             logging.getLogger(__name__).error("Failed to init search engine: %s", exc)
             hint = getattr(exc, "hint", None)
             self.engine_error = f"{exc}" + (f"\n{hint}" if hint else "")
@@ -196,7 +210,7 @@ class SearchWindow(QWidget):
             self.search_worker = SearchWorker(self.search_engine)
             self.search_worker.moveToThread(self.search_thread)
             self.search_requested.connect(self.search_worker.do_search)
-            self.search_worker.finished.connect(self.on_search_results)
+            self.search_worker.results_ready.connect(self._on_search_results_with_id)
             self.search_worker.skipped_files.connect(self.on_skipped_files)
             self.search_worker.error_occurred.connect(self.on_search_error)
             self.search_thread.start()
@@ -208,20 +222,17 @@ class SearchWindow(QWidget):
         self._update_worker: UpdateCheckWorker | None = None
         self._start_update_check()
 
-        # Debounce timer
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
-        self.search_timer.setInterval(int(self.config.watcher_debounce_seconds * 1000) if hasattr(self, 'config') else 300)
+        debounce_ms = getattr(self.config, "search_debounce_ms", 180)
+        self.search_timer.setInterval(max(0, int(debounce_ms)))
         self.search_timer.timeout.connect(self._trigger_search)
 
-        # Drag state
         self.drag_pos = None
 
         from haydar import __version__
 
         if self.config.last_seen_version == "":
-            # First install — record silently, no banner. A persistence failure
-            # must not prevent the application from starting.
             self.config.last_seen_version = __version__
             try:
                 self.config.save()
@@ -237,229 +248,468 @@ class SearchWindow(QWidget):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(15, 15, 15, 15)
 
-        # Container
         self.container = QFrame()
-        # Transparent background so it doesn't cover the window's paintEvent
-        self.container.setStyleSheet("""
-            QFrame {
-                background: transparent;
-                border: none;
-            }
-        """)
+        self.container.setStyleSheet("QFrame { background: transparent; border: none; }")
 
         shadow = QGraphicsDropShadowEffect()
-        shadow.setBlurRadius(30)
-        shadow.setColor(QColor(0, 0, 0, 153)) # 60% opacity
-        shadow.setOffset(0, 10)
+        shadow.setBlurRadius(28)
+        shadow.setColor(QColor(*ThemeColors.SHADOW_COLOR))
+        shadow.setOffset(0, 8)
         self.container.setGraphicsEffect(shadow)
 
         container_layout = QVBoxLayout(self.container)
-        container_layout.setContentsMargins(16, 16, 16, 16)
-        container_layout.setSpacing(12)
+        container_layout.setContentsMargins(0, 0, 0, 0)
+        container_layout.setSpacing(0)
 
-        # Update Banner
-        self._update_banner = QWidget()
-        self._update_banner.setStyleSheet("border: 1px solid rgba(245, 158, 11, 0.5); border-radius: 6px; padding: 4px 8px;")
+        # ---- Slot 0: Update Banner (full-width strip) ----
+        self._update_banner = QFrame()
+        self._update_banner.setObjectName("updateBanner")
+        self._update_banner.setStyleSheet(
+            f"QFrame#updateBanner {{ background: {ThemeColors.BG_DEEP}; "
+            f"border-bottom: 1px solid {ThemeColors.HAIRLINE_QSS}; "
+            "border-top-left-radius: 16px; border-top-right-radius: 16px; }"
+        )
         banner_layout = QHBoxLayout(self._update_banner)
-        banner_layout.setContentsMargins(0, 0, 0, 0)
+        banner_layout.setContentsMargins(16, 8, 12, 8)
+        banner_layout.setSpacing(8)
 
         self._update_label = QLabel()
         self._update_label.setTextFormat(Qt.PlainText)
         self._update_label.setWordWrap(True)
-        self._update_label.setStyleSheet(f"border: none; color: {ThemeColors.TEXT_PRIMARY};")
+        self._update_label.setStyleSheet(
+            f"border: none; background: transparent; color: {ThemeColors.TEXT_SECONDARY}; font-size: 12px;"
+        )
         self._update_label.setAccessibleName("Update available status")
 
-        self._download_btn = QPushButton("Download")
-        self._download_btn.setStyleSheet(f"border: 1px solid rgba(245, 158, 11, 0.5); border-radius: 4px; padding: 2px 8px; background: transparent; color: {ThemeColors.TEXT_PRIMARY};")
+        self._download_btn = QPushButton("View update")
+        self._download_btn.setCursor(Qt.PointingHandCursor)
+        self._download_btn.setStyleSheet(
+            f"QPushButton {{ border: 1px solid {ThemeColors.HAIRLINE_STRONG_QSS}; border-radius: 6px; "
+            f"padding: 3px 10px; background: {ThemeColors.BG_CARD}; color: {ThemeColors.TEXT_PRIMARY}; font-size: 12px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.BG_RAISED}; }}"
+        )
         self._download_btn.setAccessibleName("Download update")
         self._download_btn.setAccessibleDescription("Download the latest release from GitHub")
 
         self._dismiss_btn = QPushButton("×")
-        self._dismiss_btn.setStyleSheet(f"border: none; font-weight: bold; font-size: 16px; padding: 0 4px; color: {ThemeColors.TEXT_INFO_ALPHA}; background: transparent;")
+        self._dismiss_btn.setCursor(Qt.PointingHandCursor)
+        self._dismiss_btn.setFixedSize(24, 24)
+        self._dismiss_btn.setStyleSheet(
+            f"QPushButton {{ border: none; font-weight: 500; font-size: 15px; color: {ThemeColors.TEXT_MUTED}; background: transparent; border-radius: 4px; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.BG_HOVER}; color: {ThemeColors.TEXT_PRIMARY}; }}"
+        )
         self._dismiss_btn.setAccessibleName("Dismiss update")
         self._dismiss_btn.setAccessibleDescription("Hide this update notification")
 
-        banner_layout.addWidget(self._update_label)
-        banner_layout.addStretch()
+        banner_layout.addWidget(self._update_label, 1)
         banner_layout.addWidget(self._download_btn)
         banner_layout.addWidget(self._dismiss_btn)
         self._update_banner.hide()
         container_layout.addWidget(self._update_banner)
 
-        self._staleness_banner = QWidget()
-        self._staleness_banner.setObjectName("stalenessBanner")
-        self._staleness_banner.setStyleSheet(
-            "border: 1px solid rgba(234,179,8,0.4); "
-            "border-radius: 6px; padding: 4px 8px;"
-        )
-        staleness_layout = QHBoxLayout(self._staleness_banner)
-        staleness_layout.setContentsMargins(0, 0, 0, 0)
-        self._staleness_label = QLabel()
-        self._staleness_label.setTextFormat(Qt.PlainText)
-        self._staleness_label.setWordWrap(True)
-        self._staleness_label.setStyleSheet("border: none;")
-        self._staleness_label.setAccessibleName("Index freshness status")
-        self._dismiss_staleness_btn = QPushButton("×")
-        self._dismiss_staleness_btn.setObjectName("dismissStalenessButton")
-        self._dismiss_staleness_btn.setAccessibleName("Dismiss index freshness warning")
-        self._dismiss_staleness_btn.setStyleSheet(
-            "border: none; font-weight: bold; font-size: 16px; "
-            "padding: 0 4px; background: transparent;"
-        )
-        self._dismiss_staleness_btn.clicked.connect(self._dismiss_staleness)
-        staleness_layout.addWidget(self._staleness_label)
-        staleness_layout.addStretch()
-        staleness_layout.addWidget(self._dismiss_staleness_btn)
-        self._staleness_banner.hide()
-
-        # Search input, mode, and settings are layout-owned so system font and
-        # style changes cannot cause the settings control to overlap content.
+        # ---- Slot 1: Unified 56px Search Bar (kept as QHBoxLayout for test_window/test_hidpi) ----
         search_layout = QHBoxLayout()
-        search_layout.setContentsMargins(0, 0, 0, 0)
+        search_layout.setContentsMargins(16, 10, 12, 10)
         search_layout.setSpacing(10)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("🔍 Search your files...")
+        self.search_input.setPlaceholderText("Search")
+        self.search_input.setFixedHeight(36)
+        self.search_input.addAction(
+            mono_icon("search", ThemeColors.TEXT_MUTED, size=16),
+            QLineEdit.LeadingPosition,
+        )
         self.search_input.setAccessibleName("Search query")
         self.search_input.setAccessibleDescription("Enter text to search files")
-        self.search_input.setStyleSheet("""
-            QLineEdit {
-                background-color: rgba(255, 255, 255, 0.06);
-                border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 12px;
-                color: white;
-                font-family: 'Inter', sans-serif;
-                font-size: 18px;
-                padding: 10px 14px;
-            }
-            QLineEdit:focus {
-                border: 1px solid rgba(0, 212, 255, 0.5);
-                background-color: rgba(255, 255, 255, 0.08);
-            }
+        self.search_input.setStyleSheet(f"""
+            QLineEdit {{
+                background-color: {ThemeColors.BG_INPUT};
+                border: 1px solid {ThemeColors.HAIRLINE_STRONG_QSS};
+                border-radius: 8px;
+                color: {ThemeColors.TEXT_PRIMARY};
+                font-family: {ThemeMetrics.FONT_SANS};
+                font-size: 13px;
+                padding: 0px 10px;
+            }}
+            QLineEdit:focus {{
+                border: 1.5px solid {ThemeColors.ACCENT};
+                background-color: {ThemeColors.BG_INPUT};
+            }}
         """)
         self.search_input.textChanged.connect(self.on_text_changed)
-        search_layout.addWidget(self.search_input)
+        search_layout.addWidget(self.search_input, 1)
 
-        self.mode_btn = QPushButton("Semantic")
-        self.mode_btn.setCursor(Qt.PointingHandCursor)
-        self.mode_btn.setAccessibleName("Search mode")
-        self.mode_btn.setAccessibleDescription("Current mode is Semantic. Press to toggle.")
-        self.mode_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: rgba(147, 51, 234, 0.2);
-                border: 1px solid rgba(147, 51, 234, 0.5);
-                border-radius: 12px;
-                color: {ThemeColors.MODE_SEMANTIC};
-                font-weight: bold;
-                padding: 10px 15px;
-            }}
-            QPushButton:hover {{
-                background-color: rgba(147, 51, 234, 0.3);
-            }}
-        """)
-        self.mode_btn.clicked.connect(self.toggle_search_mode)
-        search_layout.addWidget(self.mode_btn)
+        # Segmented 2-option Mode Switch (Keyword | Semantic) matching design lab
+        self.mode_switch = QFrame()
+        self.mode_switch.setObjectName("modeSwitch")
+        self.mode_switch.setStyleSheet(
+            f"QFrame#modeSwitch {{ background-color: {ThemeColors.BG_DEEP}; "
+            f"border: 1px solid {ThemeColors.HAIRLINE_QSS}; border-radius: 8px; }}"
+        )
+        mode_layout = QHBoxLayout(self.mode_switch)
+        mode_layout.setContentsMargins(2, 2, 2, 2)
+        mode_layout.setSpacing(2)
 
-        self.settings_btn = QPushButton("⚙")
+        self.keyword_mode_btn = QPushButton("● Keyword")
+        self.keyword_mode_btn.setCursor(Qt.PointingHandCursor)
+        self.keyword_mode_btn.setFixedHeight(28)
+        self.keyword_mode_btn.setAccessibleName("Keyword search mode")
+        self.keyword_mode_btn.setAccessibleDescription("Search exact terms and symbols")
+        self.keyword_mode_btn.clicked.connect(lambda: self._set_search_mode("keyword"))
+
+        self.semantic_mode_btn = QPushButton("● Semantic")
+        self.semantic_mode_btn.setCursor(Qt.PointingHandCursor)
+        self.semantic_mode_btn.setFixedHeight(28)
+        self.semantic_mode_btn.setAccessibleName("Semantic search mode")
+        self.semantic_mode_btn.setAccessibleDescription("Search files by meaning")
+        self.semantic_mode_btn.clicked.connect(lambda: self._set_search_mode("semantic"))
+
+        mode_layout.addWidget(self.keyword_mode_btn)
+        mode_layout.addWidget(self.semantic_mode_btn)
+
+        # Kept alias for compatibility with existing accessibility checks/tests
+        self.mode_btn = self.semantic_mode_btn
+        self._style_mode_button()
+        search_layout.addWidget(self.mode_switch)
+
+        # 32x32 ghost Settings button
+        self.settings_btn = QPushButton()
+        self.settings_btn.setIcon(mono_icon("settings", ThemeColors.TEXT_SECONDARY, size=16))
         self.settings_btn.setMinimumSize(24, 24)
         self.settings_btn.setMaximumSize(32, 32)
+        self.settings_btn.setCursor(Qt.PointingHandCursor)
         self.settings_btn.setToolTip("Open Haydar settings (Ctrl+,)")
         self.settings_btn.setAccessibleName("Settings")
         self.settings_btn.setAccessibleDescription("Open Haydar configuration window")
-        self.settings_btn.setStyleSheet("""
-            QPushButton {
+        self.settings_btn.setStyleSheet(f"""
+            QPushButton {{
                 border: 1px solid transparent;
+                border-radius: 6px;
                 background: transparent;
-                font-size: 14px;
-            }
-            QPushButton:hover, QPushButton:focus {
-                color: #d8b4fe;
-                border-color: #00d4ff;
-            }
+                padding: 7px;
+            }}
+            QPushButton:hover {{
+                background: {ThemeColors.BG_HOVER};
+            }}
+            QPushButton:focus {{
+                border: 2px solid {ThemeColors.ACCENT};
+                background: {ThemeColors.BG_HOVER};
+            }}
         """)
         self.settings_btn.clicked.connect(self._show_settings)
         search_layout.addWidget(self.settings_btn)
 
         container_layout.addLayout(search_layout)
+
+        # Bottom hairline under the 56px search bar
+        bar_rule = QFrame()
+        bar_rule.setFixedHeight(1)
+        bar_rule.setStyleSheet(f"background: {ThemeColors.HAIRLINE_QSS}; border: none;")
+        container_layout.addWidget(bar_rule)
+
+        # Staleness banner strip
+        self._staleness_banner = QFrame()
+        self._staleness_banner.setObjectName("stalenessBanner")
+        self._staleness_banner.setStyleSheet(
+            f"QFrame#stalenessBanner {{ background: {ThemeColors.WARNING_SOFT}; "
+            f"border-bottom: 1px solid {ThemeColors.HAIRLINE_QSS}; }}"
+        )
+        staleness_layout = QHBoxLayout(self._staleness_banner)
+        staleness_layout.setContentsMargins(16, 7, 12, 7)
+        staleness_layout.setSpacing(8)
+        self._staleness_label = QLabel()
+        self._staleness_label.setTextFormat(Qt.PlainText)
+        self._staleness_label.setWordWrap(True)
+        self._staleness_label.setStyleSheet(
+            f"border: none; background: transparent; color: {ThemeColors.WARNING}; font-size: 12px;"
+        )
+        self._staleness_label.setAccessibleName("Index freshness status")
+        self._staleness_catchup_btn = QPushButton("Reindex")
+        self._staleness_catchup_btn.setObjectName("catchUpButton")
+        self._staleness_catchup_btn.setCursor(Qt.PointingHandCursor)
+        self._staleness_catchup_btn.setAccessibleName("Refresh index now")
+        self._staleness_catchup_btn.setStyleSheet(
+            f"QPushButton {{ border: 1px solid {ThemeColors.HAIRLINE_STRONG_QSS}; border-radius: 6px; "
+            f"padding: 3px 10px; background: {ThemeColors.BG_CARD}; color: {ThemeColors.TEXT_PRIMARY}; font-size: 12px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.BG_RAISED}; }}"
+        )
+        self._staleness_catchup_btn.clicked.connect(self._on_catch_up_clicked)
+        self._dismiss_staleness_btn = QPushButton("×")
+        self._dismiss_staleness_btn.setObjectName("dismissStalenessButton")
+        self._dismiss_staleness_btn.setCursor(Qt.PointingHandCursor)
+        self._dismiss_staleness_btn.setFixedSize(24, 24)
+        self._dismiss_staleness_btn.setAccessibleName("Dismiss index freshness warning")
+        self._dismiss_staleness_btn.setStyleSheet(
+            f"QPushButton {{ border: none; font-weight: 500; font-size: 15px; background: transparent; color: {ThemeColors.TEXT_MUTED}; border-radius: 4px; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.BG_HOVER}; color: {ThemeColors.TEXT_PRIMARY}; }}"
+        )
+        self._dismiss_staleness_btn.clicked.connect(self._dismiss_staleness)
+        staleness_layout.addWidget(self._staleness_label, 1)
+        staleness_layout.addWidget(self._staleness_catchup_btn)
+        staleness_layout.addWidget(self._dismiss_staleness_btn)
+        self._staleness_banner.hide()
         container_layout.addWidget(self._staleness_banner)
 
+        # Index Status Band (integrated 3px progress rail inside the band card)
+        self._band_wrap = QWidget()
+        band_wrap_layout = QVBoxLayout(self._band_wrap)
+        band_wrap_layout.setContentsMargins(12, 8, 12, 4)
+        band_wrap_layout.setSpacing(0)
         self.index_band = IndexStatusBand()
         self.index_band.hide()
-        container_layout.addWidget(self.index_band)
+        band_wrap_layout.addWidget(self.index_band)
+        self._band_wrap.hide()
+        container_layout.addWidget(self._band_wrap)
 
-        # Scroll area for results
+        # Thin single-hue cobalt bar shown while a query is running.
+        self._searching_bar = ShimmerProgressBar(height=2, parent=self.container)
+        self._searching_bar.hide()
+        container_layout.addWidget(self._searching_bar)
+
+        # ---- Dedicated Empty State ----
+        self._empty_state = QWidget()
+        empty_layout = QVBoxLayout(self._empty_state)
+        empty_layout.setContentsMargins(24, 18, 24, 18)
+        empty_layout.setSpacing(6)
+        empty_layout.setAlignment(Qt.AlignCenter)
+
+        empty_ico = QLabel()
+        empty_ico.setPixmap(icon_pixmap("search", ThemeColors.TEXT_MUTED, size=22))
+        empty_ico.setFixedHeight(24)
+        empty_ico.setAlignment(Qt.AlignCenter)
+        self._empty_title = QLabel("Type to search local files")
+        self._empty_title.setAlignment(Qt.AlignCenter)
+        self._empty_title.setStyleSheet(
+            f"color: {ThemeColors.TEXT_PRIMARY}; font-size: 14px; font-weight: 500;"
+        )
+        empty_sub = QLabel("Use Keyword for exact terms or Semantic to search by meaning")
+        empty_sub.setAlignment(Qt.AlignCenter)
+        empty_sub.setWordWrap(False)
+        empty_sub.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 12px;")
+        empty_layout.addWidget(empty_ico)
+        empty_layout.addWidget(self._empty_title)
+        empty_layout.addWidget(empty_sub)
+        container_layout.addWidget(self._empty_state, 1)
+
+        # ---- Dedicated No Results State ----
+        self._no_results_state = QWidget()
+        nr_layout = QVBoxLayout(self._no_results_state)
+        nr_layout.setContentsMargins(24, 18, 24, 18)
+        nr_layout.setSpacing(6)
+        nr_layout.setAlignment(Qt.AlignCenter)
+
+        nr_ico = QLabel()
+        nr_ico.setPixmap(icon_pixmap("search", ThemeColors.TEXT_MUTED, size=22))
+        nr_ico.setFixedHeight(24)
+        nr_ico.setAlignment(Qt.AlignCenter)
+        self._no_results_title = QLabel("No matches found")
+        self._no_results_title.setTextFormat(Qt.PlainText)
+        self._no_results_title.setAlignment(Qt.AlignCenter)
+        self._no_results_title.setStyleSheet(
+            f"color: {ThemeColors.TEXT_PRIMARY}; font-size: 14px; font-weight: 500;"
+        )
+        nr_sub = QLabel("Try switching modes or adding another indexed folder")
+        nr_sub.setAlignment(Qt.AlignCenter)
+        nr_sub.setStyleSheet(f"color: {ThemeColors.TEXT_SECONDARY}; font-size: 12px;")
+
+        nr_btns = QHBoxLayout()
+        nr_btns.setContentsMargins(0, 8, 0, 0)
+        nr_btns.setSpacing(8)
+        nr_btns.setAlignment(Qt.AlignCenter)
+
+        self._try_keyword_btn = QPushButton("Try Keyword mode")
+        self._try_keyword_btn.setObjectName("tryKeywordButton")
+        self._try_keyword_btn.setCursor(Qt.PointingHandCursor)
+        self._try_keyword_btn.setFixedHeight(28)
+        self._try_keyword_btn.setAccessibleName("Switch to keyword search mode")
+        self._try_keyword_btn.setStyleSheet(
+            f"QPushButton {{ background: {ThemeColors.PRIMARY_FILL}; color: {ThemeColors.PRIMARY_INK}; "
+            f"border: 1px solid {ThemeColors.PRIMARY_FILL}; border-radius: 6px; padding: 0px 12px; font-size: 12px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.PRIMARY_FILL_HOVER}; }}"
+        )
+        self._try_keyword_btn.clicked.connect(self._try_keyword_mode)
+
+        self._manage_folders_btn = QPushButton("Manage folders")
+        self._manage_folders_btn.setCursor(Qt.PointingHandCursor)
+        self._manage_folders_btn.setFixedHeight(28)
+        self._manage_folders_btn.setAccessibleName("Manage indexed folders")
+        self._manage_folders_btn.setStyleSheet(
+            f"QPushButton {{ background: {ThemeColors.BG_CARD}; color: {ThemeColors.TEXT_PRIMARY}; "
+            f"border: 1px solid {ThemeColors.HAIRLINE_STRONG_QSS}; border-radius: 6px; padding: 0px 12px; font-size: 12px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.BG_RAISED}; }}"
+        )
+        self._manage_folders_btn.clicked.connect(self._show_settings)
+
+        nr_btns.addWidget(self._try_keyword_btn)
+        nr_btns.addWidget(self._manage_folders_btn)
+        nr_layout.addWidget(nr_ico)
+        nr_layout.addWidget(self._no_results_title)
+        nr_layout.addWidget(nr_sub)
+        nr_layout.addLayout(nr_btns)
+        self._no_results_state.hide()
+        container_layout.addWidget(self._no_results_state, 1)
+
+        # ---- Dedicated Error Callout State (.err-box) ----
+        self._error_state = QWidget()
+        err_outer = QVBoxLayout(self._error_state)
+        err_outer.setContentsMargins(16, 16, 16, 16)
+        err_box = QFrame()
+        err_box.setObjectName("launcherErrorBox")
+        err_box.setStyleSheet(
+            f"QFrame#launcherErrorBox {{ background: {ThemeColors.ERROR_SOFT}; "
+            f"border: 1px solid {ThemeColors.ERROR_BORDER_QSS}; border-radius: 8px; }}"
+        )
+        err_row = QHBoxLayout(err_box)
+        err_row.setContentsMargins(16, 14, 16, 16)
+        err_row.setSpacing(10)
+
+        err_ico = QLabel()
+        err_ico.setPixmap(icon_pixmap("error", ThemeColors.ERROR, size=16))
+        err_ico.setFixedSize(16, 16)
+        err_row.addWidget(err_ico, alignment=Qt.AlignTop)
+
+        err_col = QVBoxLayout()
+        err_col.setSpacing(6)
+        err_title = QLabel("Search engine unavailable")
+        err_title.setStyleSheet(
+            f"color: {ThemeColors.ERROR}; font-size: 13px; font-weight: 500; background: transparent;"
+        )
+        self._error_detail_label = QLabel("")
+        self._error_detail_label.setTextFormat(Qt.PlainText)
+        self._error_detail_label.setWordWrap(True)
+        self._error_detail_label.setMinimumHeight(36)
+        self._error_detail_label.setStyleSheet(
+            f"color: {ThemeColors.TEXT_SECONDARY}; font-size: 12px; background: transparent;"
+        )
+
+        err_btns = QHBoxLayout()
+        err_btns.setContentsMargins(0, 12, 0, 2)
+        err_btns.setSpacing(8)
+        self._retry_search_btn = QPushButton("Retry")
+        self._retry_search_btn.setObjectName("retrySearchButton")
+        self._retry_search_btn.setCursor(Qt.PointingHandCursor)
+        self._retry_search_btn.setFixedHeight(28)
+        self._retry_search_btn.setAccessibleName("Retry search")
+        self._retry_search_btn.setStyleSheet(
+            f"QPushButton {{ background: {ThemeColors.PRIMARY_FILL}; color: {ThemeColors.PRIMARY_INK}; "
+            f"border: 1px solid {ThemeColors.PRIMARY_FILL}; border-radius: 6px; padding: 0px 12px; font-size: 12px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.PRIMARY_FILL_HOVER}; }}"
+        )
+        self._retry_search_btn.clicked.connect(self._trigger_search)
+
+        self._view_log_btn = QPushButton("View log")
+        self._view_log_btn.setCursor(Qt.PointingHandCursor)
+        self._view_log_btn.setFixedHeight(28)
+        self._view_log_btn.setAccessibleName("View Haydar log file")
+        self._view_log_btn.setStyleSheet(
+            f"QPushButton {{ background: {ThemeColors.BG_CARD}; color: {ThemeColors.TEXT_PRIMARY}; "
+            f"border: 1px solid {ThemeColors.HAIRLINE_STRONG_QSS}; border-radius: 6px; padding: 0px 12px; font-size: 12px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.BG_RAISED}; }}"
+        )
+        self._view_log_btn.clicked.connect(self._open_log)
+
+        err_btns.addWidget(self._retry_search_btn)
+        err_btns.addWidget(self._view_log_btn)
+        err_btns.addStretch(1)
+
+        err_col.addWidget(err_title)
+        err_col.addWidget(self._error_detail_label)
+        err_col.addLayout(err_btns)
+        err_row.addLayout(err_col, 1)
+        err_outer.addWidget(err_box)
+        self._error_state.hide()
+        container_layout.addWidget(self._error_state, 1)
+
+        # ---- Scrollable Results List ----
         self.scroll_area = QScrollArea()
         self.scroll_area.setAccessibleName("Search results area")
         self.scroll_area.setAccessibleDescription("Scrollable area containing matching files")
         self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll_area.setStyleSheet("""
-            QScrollArea {
-                background: transparent;
-                border: none;
-            }
-            QScrollBar:vertical {
-                background: transparent;
-                width: 8px;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(255, 255, 255, 0.2);
-                border-radius: 4px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: rgba(255, 255, 255, 0.3);
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
+            QScrollArea { background: transparent; border: none; }
+            QScrollBar:vertical { background: transparent; width: 7px; }
+            QScrollBar::handle:vertical { background: rgba(31, 27, 22, 48); border-radius: 3px; }
+            QScrollBar::handle:vertical:hover { background: rgba(31, 27, 22, 82); }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
         """)
         self.results_list = ResultsList()
+        self.results_list.setStyleSheet("background: transparent;")
         self.results_list.result_activated.connect(self.open_file)
+        self.scroll_area.viewport().setStyleSheet("background: transparent;")
         self.scroll_area.setWidget(self.results_list)
         self.scroll_area.hide()
-        container_layout.addWidget(self.scroll_area)
+        container_layout.addWidget(self.scroll_area, 1)
 
-        # Status and Skipped
-        status_layout = QHBoxLayout()
+        # ---- Dedicated 40px Recessed Footer (#efe9df) with Keycap Badges ----
+        self._footer = QFrame()
+        self._footer.setObjectName("launcherFooter")
+        self._footer.setFixedHeight(ThemeMetrics.FOOTER_HEIGHT)
+        self._footer.setStyleSheet(
+            f"QFrame#launcherFooter {{ background-color: {ThemeColors.BG_DEEP}; "
+            f"border-top: 1px solid {ThemeColors.HAIRLINE_QSS}; "
+            "border-bottom-left-radius: 16px; border-bottom-right-radius: 16px; }"
+        )
+        status_layout = QHBoxLayout(self._footer)
+        status_layout.setContentsMargins(16, 0, 16, 0)
+        status_layout.setSpacing(8)
 
-        self.status_label = QLabel()
+        self._footer_dot = StatusDot(ThemeColors.POSITIVE, size=6, parent=self._footer)
+        status_layout.addWidget(self._footer_dot)
+
+        self.status_label = QLabel("Ready")
         self.status_label.setTextFormat(Qt.PlainText)
-        self.status_label.setStyleSheet(f"color: {ThemeColors.TEXT_INFO_ALPHA}; font-size: 11px;")
-        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 12px;")
         self.status_label.setAccessibleName("Search status")
-        self.status_label.hide()
 
         self.skipped_label = QLabel()
         self.skipped_label.setTextFormat(Qt.PlainText)
-        self.skipped_label.setStyleSheet(f"color: {ThemeColors.TEXT_ERROR_ALPHA}; font-size: 11px;")
+        self.skipped_label.setStyleSheet(f"color: {ThemeColors.ERROR}; font-size: 11px;")
         self.skipped_label.setAccessibleName("Skipped files warning")
         self.skipped_label.hide()
 
         status_layout.addWidget(self.status_label)
-        status_layout.addStretch()
         status_layout.addWidget(self.skipped_label)
+        status_layout.addStretch(1)
 
-        container_layout.addLayout(status_layout)
+        self._result_hints = QWidget()
+        rh_layout = QHBoxLayout(self._result_hints)
+        rh_layout.setContentsMargins(0, 0, 0, 0)
+        rh_layout.setSpacing(10)
+        for key, lbl in (("↵", "Open"), ("Ctrl+↵", "Reveal")):
+            pair = QHBoxLayout()
+            pair.setSpacing(5)
+            pair.addWidget(KeycapBadge(key))
+            t = QLabel(lbl)
+            t.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 12px;")
+            pair.addWidget(t)
+            rh_layout.addLayout(pair)
+        self._result_hints.hide()
+        status_layout.addWidget(self._result_hints)
 
+        for key, lbl in (("Tab", "Mode"), ("Esc", "Close")):
+            pair = QHBoxLayout()
+            pair.setSpacing(5)
+            pair.addWidget(KeycapBadge(key))
+            t = QLabel(lbl)
+            t.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 12px;")
+            pair.addWidget(t)
+            status_layout.addLayout(pair)
+
+        container_layout.addWidget(self._footer)
         main_layout.addWidget(self.container)
 
-        # The band owns its own progress indicator, driven by job snapshots
-        # rather than by polling for a lock file.
-        main_layout.addWidget(self.index_band.progress)
-
-        QWidget.setTabOrder(self.search_input, self.mode_btn)
-        QWidget.setTabOrder(self.mode_btn, self._download_btn)
-        QWidget.setTabOrder(self._download_btn, self._dismiss_btn)
-        QWidget.setTabOrder(self._dismiss_btn, self.settings_btn)
+        QWidget.setTabOrder(self.search_input, self.keyword_mode_btn)
+        QWidget.setTabOrder(self.keyword_mode_btn, self.semantic_mode_btn)
+        QWidget.setTabOrder(self.semantic_mode_btn, self.settings_btn)
 
     def _target_screen(self):
-        """Return the screen relevant to this invocation, never an unrelated primary."""
         screen = QApplication.screenAt(QCursor.pos())
         if screen is None and self.windowHandle() is not None:
             screen = self.windowHandle().screen()
         return screen or QApplication.primaryScreen()
 
     def _logical_width(self, screen=None) -> int:
-        """Return design width clamped to the target work area in logical pixels."""
         screen = screen or self._target_screen()
         if screen is None:
             return self.BASE_WIDTH
@@ -467,7 +717,6 @@ class SearchWindow(QWidget):
         return min(self.BASE_WIDTH, available_width)
 
     def _set_logical_size(self, width: int, height: int, screen=None) -> None:
-        """Fit logical dimensions to the target screen without DPR multiplication."""
         logical_width = max(1, int(width))
         logical_height = max(1, int(height))
         screen = screen or self._target_screen()
@@ -478,13 +727,9 @@ class SearchWindow(QWidget):
         self.setFixedSize(logical_width, logical_height)
 
     def _set_content_height(self, base_height: int, screen=None) -> None:
-        """Size the active state while allowing wrapped dynamic text to expand."""
         self._current_base_height = base_height
         self.layout().activate()
         extra_height = 0
-        # isVisible() is false while the top-level window is hidden, even when a
-        # child is intended to appear at the next show. isHidden() tracks the
-        # child's explicit state and therefore also works during construction.
         if not self._update_banner.isHidden():
             extra_height += self._update_banner.sizeHint().height() + 12
         if not self._staleness_banner.isHidden():
@@ -492,28 +737,22 @@ class SearchWindow(QWidget):
         if self._whatsnew_banner is not None and not self._whatsnew_banner.isHidden():
             extra_height += 40
         if not self.index_band.isHidden():
-            extra_height += self.index_band.sizeHint().height() + 8
-        if not self.status_label.isHidden():
-            one_line_height = self.status_label.fontMetrics().lineSpacing()
-            # The error baseline reserves room for the message, log path, and
-            # one platform-dependent wrap line. Longer text may still expand it.
-            baseline_lines = 3 if base_height == self.BASE_ERROR_HEIGHT else 1
-            status_height_budget = baseline_lines * one_line_height + max(
-                0, base_height - self.BASE_EMPTY_HEIGHT
+            self._band_wrap.show()
+            extra_height += self.index_band.sizeHint().height() + 12
+        else:
+            self._band_wrap.hide()
+        target_width = self._logical_width(screen)
+        if not self._error_state.isHidden() and base_height == self.BASE_ERROR_HEIGHT:
+            content_width = max(120, target_width - 110)
+            err_h = (
+                self._error_detail_label.heightForWidth(content_width)
+                if self._error_detail_label.hasHeightForWidth()
+                else self._error_detail_label.sizeHint().height()
             )
-            extra_height += max(
-                0, self.status_label.sizeHint().height() - status_height_budget
-            )
-        self._set_logical_size(
-            self._logical_width(screen), base_height + extra_height, screen
-        )
+            extra_height += max(0, err_h - 68)
+        self._set_logical_size(target_width, base_height + extra_height, screen)
 
     def set_indexing_status(self, message: str | None) -> None:
-        """Show a plain indexing message.
-
-        Retained for callers that only need to display text; structured job
-        state goes through ``index_band.update_snapshot`` instead.
-        """
         if message:
             self.index_band.show_message(message)
         else:
@@ -521,13 +760,11 @@ class SearchWindow(QWidget):
         self.refresh_layout()
 
     def refresh_layout(self) -> None:
-        """Recompute window height after a banner or the status band changes."""
         self._set_content_height(
             getattr(self, "_current_base_height", self.BASE_EMPTY_HEIGHT)
         )
 
     def _start_staleness_check(self) -> None:
-        """Estimate index staleness without delaying window construction."""
         thread = QThread(self)
         worker = _StalenessWorker(self.config)
         worker.moveToThread(thread)
@@ -543,7 +780,7 @@ class SearchWindow(QWidget):
             return
         message = (
             f"~{count} files may be unindexed. "
-            "Run haydar watch to keep results current."
+            "Refresh index to keep results current."
         )
         self._staleness_label.setText(message)
         self._staleness_label.setAccessibleDescription(message)
@@ -552,6 +789,13 @@ class SearchWindow(QWidget):
             getattr(self, "_current_base_height", self.BASE_EMPTY_HEIGHT)
         )
 
+    def _on_catch_up_clicked(self) -> None:
+        self._staleness_banner.hide()
+        self._set_content_height(
+            getattr(self, "_current_base_height", self.BASE_EMPTY_HEIGHT)
+        )
+        self.catch_up_requested.emit()
+
     def _dismiss_staleness(self) -> None:
         self._staleness_banner.hide()
         self._set_content_height(
@@ -559,7 +803,6 @@ class SearchWindow(QWidget):
         )
 
     def _start_update_check(self) -> None:
-        """Start the one-shot update worker behind a patchable lifecycle boundary."""
         thread = QThread(self)
         worker = UpdateCheckWorker(self.config)
         worker.moveToThread(thread)
@@ -579,7 +822,6 @@ class SearchWindow(QWidget):
             logging.getLogger(__name__).exception(
                 "Could not persist the update-check timestamp"
             )
-
 
     def on_update_available(self, version: str) -> None:
         self._available_version = version
@@ -607,101 +849,129 @@ class SearchWindow(QWidget):
         self.config.save()
         self._set_content_height(self._current_base_height)
 
+    def _open_log(self) -> None:
+        try:
+            os.startfile(str(get_log_path()))
+        except OSError:
+            logging.getLogger(__name__).exception("Could not open log file")
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-
         painter.fillRect(self.rect(), Qt.transparent)
-
         rect = self.rect().adjusted(15, 15, -15, -15)
-
-        bg_color = QColor(20, 20, 30, 235)
-        painter.setBrush(QBrush(bg_color))
-
-        pen = QPen(QColor(255, 255, 255, 20))
+        painter.setBrush(QBrush(QColor(ThemeColors.BG_CARD)))
+        pen = QPen(QColor(31, 27, 22, 46))
         pen.setWidth(1)
         painter.setPen(pen)
-
         painter.drawRoundedRect(rect, 16, 16)
 
-    def toggle_search_mode(self):
-        if self.search_mode == "semantic":
-            self.search_mode = "keyword"
-            self.mode_btn.setText("Keyword")
+    def _style_mode_button(self) -> None:
+        kw_active = self.search_mode == "keyword"
+        active_tpl = (
+            f"QPushButton {{ background: {ThemeColors.BG_CARD}; color: {ThemeColors.TEXT_PRIMARY}; "
+            f"border: 1px solid {ThemeColors.HAIRLINE_QSS}; border-radius: 6px; padding: 0px 10px; "
+            f"font-size: 12px; font-weight: 500; }}"
+        )
+        inactive_tpl = (
+            f"QPushButton {{ background: transparent; color: {ThemeColors.TEXT_MUTED}; "
+            f"border: 1px solid transparent; border-radius: 6px; padding: 0px 10px; "
+            f"font-size: 12px; font-weight: 500; }} "
+            f"QPushButton:hover {{ color: {ThemeColors.TEXT_PRIMARY}; }}"
+        )
+        kw_dot = f'<span style="color:{ThemeColors.KEYWORD_ACCENT};">●</span>' if kw_active else '<span style="color:rgba(112,102,90,0.4);">●</span>'
+        sem_dot = f'<span style="color:{ThemeColors.ACCENT};">●</span>' if not kw_active else '<span style="color:rgba(112,102,90,0.4);">●</span>'
+        self.keyword_mode_btn.setText("● Keyword")
+        self.semantic_mode_btn.setText("● Semantic")
+        self.keyword_mode_btn.setStyleSheet(
+            active_tpl.replace(ThemeColors.TEXT_PRIMARY, ThemeColors.MODE_KEYWORD) if kw_active else inactive_tpl
+        )
+        self.semantic_mode_btn.setStyleSheet(
+            active_tpl.replace(ThemeColors.TEXT_PRIMARY, ThemeColors.MODE_SEMANTIC) if not kw_active else inactive_tpl
+        )
+        del kw_dot, sem_dot
+        if kw_active:
+            self.mode_btn = self.keyword_mode_btn
             self.mode_btn.setAccessibleName("Search mode: Keyword")
-            self.mode_btn.setAccessibleDescription("Current mode is Keyword. Press to toggle.")
-            self.mode_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: rgba(16, 185, 129, 0.2);
-                    border: 1px solid rgba(16, 185, 129, 0.5);
-                    border-radius: 12px;
-                    color: {ThemeColors.MODE_KEYWORD};
-                    font-weight: bold;
-                    padding: 10px 15px;
-                }}
-                QPushButton:hover {{
-                    background-color: rgba(16, 185, 129, 0.3);
-                }}
-            """)
+            self.mode_btn.setAccessibleDescription("Current mode is Keyword. Press Tab to toggle.")
         else:
-            self.search_mode = "semantic"
-            self.mode_btn.setText("Semantic")
+            self.mode_btn = self.semantic_mode_btn
             self.mode_btn.setAccessibleName("Search mode: Semantic")
-            self.mode_btn.setAccessibleDescription("Current mode is Semantic. Press to toggle.")
-            self.mode_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: rgba(147, 51, 234, 0.2);
-                    border: 1px solid rgba(147, 51, 234, 0.5);
-                    border-radius: 12px;
-                    color: {ThemeColors.MODE_SEMANTIC};
-                    font-weight: bold;
-                    padding: 10px 15px;
-                }}
-                QPushButton:hover {{
-                    background-color: rgba(147, 51, 234, 0.3);
-                }}
-            """)
+            self.mode_btn.setAccessibleDescription("Current mode is Semantic. Press Tab to toggle.")
+
+    def _set_search_mode(self, mode: str) -> None:
+        if mode == self.search_mode:
+            self.search_input.setFocus()
+            return
+        self.search_mode = mode
+        self._force_cascade_next = True
+        self._style_mode_button()
         self._trigger_search()
         self.search_input.setFocus()
+
+    def toggle_search_mode(self):
+        self._set_search_mode("keyword" if self.search_mode == "semantic" else "semantic")
 
     def toggle(self):
         if self.isVisible():
             self.hide()
         else:
             self.search_input.clear()
+            self._had_results = False
+            self._force_cascade_next = True
             self.results_list.set_results([], "")
             self.scroll_area.hide()
-            self.status_label.hide()
+            self._no_results_state.hide()
+            self._error_state.hide()
+            self._empty_state.show()
+            self._result_hints.hide()
             self.skipped_label.hide()
+            self._footer_dot.set_color(ThemeColors.POSITIVE)
+            self.status_label.setText("Ready")
             screen = self._target_screen()
             self._set_content_height(self.BASE_EMPTY_HEIGHT, screen)
 
             if screen is not None:
                 available = screen.availableGeometry()
-                # Sizing happens against this same work area, so the full window
-                # is reachable even on portrait/tiny or heterogeneous monitors.
                 fitted_x = available.left() + (available.width() - self.width()) // 2
                 fitted_y = available.top() + (available.height() - self.height()) // 2
                 max_x = available.right() - self.width() + 1
                 max_y = available.bottom() - self.height() + 1
                 x = min(max(fitted_x, available.left()), max_x)
                 y = min(max(fitted_y, available.top()), max_y)
-                # Apply the preferred upward offset only within safe bounds.
                 y = max(available.top(), y - self.VERTICAL_OFFSET)
                 self.move(x, y)
 
             self.show()
+            self._entrance_anim = animate_window_fade_in(
+                self,
+                self.config.window_opacity / 100.0,
+                duration_ms=MODAL_ENTER_MS,
+                rise_px=RISE_PX,
+            )
             self.activateWindow()
             self.search_input.setFocus()
 
     def on_text_changed(self, text: str):
         if not text.strip():
             self.search_timer.stop()
+            self._active_request_id += 1
             if self.search_worker is not None:
+                self.search_worker.set_request_id(self._active_request_id)
                 self.search_worker.cancel()
+            self._searching_bar.hide()
+            self._try_keyword_btn.hide()
+            self._retry_search_btn.hide()
+            self._had_results = False
+            self._force_cascade_next = True
             self.results_list.set_results([], "")
             self.scroll_area.hide()
-            self.status_label.hide()
+            self._no_results_state.hide()
+            self._error_state.hide()
+            self._empty_state.show()
+            self._result_hints.hide()
+            self.status_label.setText("Ready")
+            self._footer_dot.set_color(ThemeColors.POSITIVE)
             self.skipped_label.hide()
             self._set_content_height(self.BASE_EMPTY_HEIGHT)
         else:
@@ -710,60 +980,115 @@ class SearchWindow(QWidget):
     def _trigger_search(self):
         query = self.search_input.text().strip()
 
-        # If the search engine failed to initialize, surface the error instead.
         if self.search_worker is None:
             if query and self.engine_error:
                 self.on_search_error(self.engine_error)
             return
 
-        # Cancel any inflight search
+        self._active_request_id += 1
+        self.search_worker.set_request_id(self._active_request_id)
         self.search_worker.cancel()
 
         if query:
+            self._try_keyword_btn.hide()
+            self._retry_search_btn.hide()
+            self.status_label.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 12px;")
+            self.status_label.setText("Searching…")
+            self.status_label.setAccessibleDescription("Searching…")
+            self.status_label.show()
+            self._searching_bar.set_indeterminate()
+            self._searching_bar.show()
             self.search_requested.emit(query, self.search_mode, self.config.results_limit)
+
+    def _on_search_results_with_id(self, request_id: int, results: list[SearchResult]) -> None:
+        if request_id != self._active_request_id:
+            return
+        self.on_search_results(results)
+
+    def _try_keyword_mode(self) -> None:
+        target = "keyword" if self.search_mode == "semantic" else "semantic"
+        self._set_search_mode(target)
 
     def on_search_results(self, results: list[SearchResult]):
         query = self.search_input.text().strip()
-        self.results_list.set_results(results, query)
+        self._searching_bar.hide()
+        self._retry_search_btn.hide()
+        self._error_state.hide()
+        self._empty_state.hide()
 
-        # Reset status label styling in case of previous errors
-        self.status_label.setStyleSheet(f"color: {ThemeColors.TEXT_INFO_ALPHA}; font-size: 11px;")
+        should_animate = bool(results) and (self._force_cascade_next or not self._had_results)
+        self._force_cascade_next = False
+        self.results_list.set_results(results, query, mode=self.search_mode, animate=should_animate)
+        self.status_label.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 12px;")
 
         if results:
+            self._had_results = True
+            self._try_keyword_btn.hide()
+            self._no_results_state.hide()
             self.scroll_area.show()
+            self._result_hints.show()
+            self._footer_dot.set_color(ThemeColors.POSITIVE)
             self.status_label.setText(f"{len(results)} results found")
             self.status_label.setAccessibleDescription(f"{len(results)} results found")
             self.status_label.show()
             self._set_content_height(self.BASE_RESULTS_HEIGHT)
         else:
+            self._had_results = False
             self.scroll_area.hide()
-            # A successful empty search replaces any previous error state.
-            self.status_label.setText("No results found")
-            self.status_label.setAccessibleDescription("No results found")
+            self._result_hints.hide()
+            self._footer_dot.set_color(ThemeColors.TEXT_MUTED)
+            summary = get_index_summary(is_indexing=self._is_indexing)
+            folder_count = len(self.config.folders)
+            if summary.indexed_file_count > 0:
+                msg = (
+                    f"No results ({summary.indexed_file_count:,} files in "
+                    f"{folder_count} folder(s))"
+                )
+            elif folder_count == 0:
+                msg = "No results — no folders configured"
+            else:
+                msg = f"No results ({folder_count} folder(s) configured)"
+            self._no_results_title.setText(
+                f'No matches for "{query}"' if query else "No matches found"
+            )
+            self.status_label.setText(msg)
+            self.status_label.setAccessibleDescription(msg)
             self.status_label.show()
+            self._try_keyword_btn.setText(
+                "Try Keyword mode" if self.search_mode == "semantic" else "Try Semantic mode"
+            )
+            self._try_keyword_btn.setVisible(self.search_mode == "semantic" and bool(query))
+            self._no_results_state.show()
             self._set_content_height(self.BASE_EMPTY_HEIGHT)
 
     def on_search_error(self, message: str):
-        """Handle errors from the search worker."""
-        from haydar.config import get_log_path
+        """Handle errors from the search worker with the dedicated error callout."""
+        self._searching_bar.hide()
+        self._try_keyword_btn.hide()
+        self._empty_state.hide()
+        self._no_results_state.hide()
+        self.scroll_area.hide()
+        self._result_hints.hide()
+        self._error_state.show()
+        self._retry_search_btn.show()
+        self._footer_dot.set_color(ThemeColors.ERROR)
 
         log_msg = f"Full log: {get_log_path()}"
         if log_msg not in message:
             message = f"{message}\n{log_msg}"
 
-        self.status_label.setText(f"Error: {message}")
+        self._error_detail_label.setText(message)
+        self.status_label.setText("Search unavailable — see details above")
         self.status_label.setAccessibleDescription("Error: " + message)
-        self.status_label.setStyleSheet(f"color: {ThemeColors.TEXT_ERROR_ALPHA}; font-size: 12px; font-weight: bold;")
+        self.status_label.setStyleSheet(f"color: {ThemeColors.ERROR}; font-size: 12px; font-weight: 500;")
         self.status_label.show()
-
-        # Adjust size to fit multiline error text
         self._set_content_height(self.BASE_ERROR_HEIGHT)
 
     def on_skipped_files(self, skipped: list[str]):
         if skipped:
-            msg = f"{len(skipped)} files skipped (e.g. permission denied)"
+            msg = f"{len(skipped)} files skipped"
             self.skipped_label.setText(msg)
-            self.skipped_label.setAccessibleDescription(msg)
+            self.skipped_label.setAccessibleDescription(f"{len(skipped)} files skipped (e.g. permission denied)")
             self.skipped_label.show()
             self.skipped_label.setToolTip("\n".join(skipped[:10]) + ("\n..." if len(skipped) > 10 else ""))
         else:
@@ -779,6 +1104,17 @@ class SearchWindow(QWidget):
             self._show_settings()
         elif event.key() == Qt.Key_Escape:
             self.hide()
+        elif event.key() == Qt.Key_Tab and self.search_input.hasFocus():
+            self.toggle_search_mode()
+            event.accept()
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() == Qt.ControlModifier:
+            result = self.results_list.get_selected_result()
+            if result and os.path.exists(result.file_path):
+                import subprocess
+                if sys.platform == "win32":
+                    subprocess.Popen(["explorer", "/select,", os.path.normpath(result.file_path)])
+                self.hide()
+                event.accept()
         elif event.key() == Qt.Key_Return or event.key() == Qt.Key_Enter or event.key() == Qt.Key_Space:
             focus_widget = QApplication.focusWidget()
             if isinstance(focus_widget, QPushButton) or self.search_input.hasFocus():
@@ -853,12 +1189,17 @@ class SearchWindow(QWidget):
             self._settings_window.show_settings()
 
     def on_config_changed(self, config: HaydarConfig) -> None:
+        previous_folders = list(self._configured_folders)
         self.config = config
         self._restart_hotkey(config.hotkey)
         self.setWindowOpacity(config.window_opacity / 100.0)
-        self.search_timer.setInterval(int(config.watcher_debounce_seconds * 1000))
+        debounce_ms = getattr(config, "search_debounce_ms", 180)
+        self.search_timer.setInterval(max(0, int(debounce_ms)))
+        if hasattr(config, "default_search_mode") and not self.search_input.text().strip():
+            if config.default_search_mode in ("semantic", "keyword"):
+                self.search_mode = config.default_search_mode
+                self._style_mode_button()
         if config.always_on_top != self._always_on_top:
-            # Reapplying window flags requires hide() and show(), causing a one-frame flicker.
             self.hide()
             flags = self.windowFlags()
             if config.always_on_top:
@@ -868,6 +1209,9 @@ class SearchWindow(QWidget):
             self.setWindowFlags(flags)
             self.show()
             self._always_on_top = config.always_on_top
+        if list(config.folders) != previous_folders:
+            self._configured_folders = list(config.folders)
+            self.folders_changed_requested.emit(list(config.folders))
 
     def _restart_hotkey(self, hotkey: str) -> None:
         if self._hotkey_listener is not None:
@@ -876,18 +1220,21 @@ class SearchWindow(QWidget):
         self._hotkey_listener.start()
 
     def _show_whatsnew_banner(self, version: str) -> None:
-        self._whatsnew_banner = QWidget()
+        self._whatsnew_banner = QFrame()
         self._whatsnew_banner.setObjectName("whatsNewBanner")
         self._whatsnew_banner.setStyleSheet(
-            "border: 1px solid rgba(99,102,241,0.5); "
-            "border-radius: 6px; padding: 4px 8px;"
+            f"QFrame#whatsNewBanner {{ background: {ThemeColors.ACCENT_SOFT_QSS}; "
+            f"border-bottom: 1px solid {ThemeColors.HAIRLINE_QSS}; }}"
         )
         layout = QHBoxLayout(self._whatsnew_banner)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(16, 7, 12, 7)
+        layout.setSpacing(8)
 
-        self._whatsnew_label = QLabel(f"Updated to Haydar {version}!")
+        self._whatsnew_label = QLabel(f"Updated to Haydar {version}")
         self._whatsnew_label.setTextFormat(Qt.PlainText)
-        self._whatsnew_label.setStyleSheet("border: none;")
+        self._whatsnew_label.setStyleSheet(
+            f"border: none; background: transparent; color: {ThemeColors.TEXT_PRIMARY}; font-size: 12px;"
+        )
         self._whatsnew_label.setAccessibleName("Haydar update status")
         self._whatsnew_label.setAccessibleDescription(
             f"Haydar was updated to version {version}"
@@ -895,30 +1242,31 @@ class SearchWindow(QWidget):
 
         self._see_whatsnew_btn = QPushButton("See what's new")
         self._see_whatsnew_btn.setObjectName("seeWhatsNewButton")
+        self._see_whatsnew_btn.setCursor(Qt.PointingHandCursor)
         self._see_whatsnew_btn.setAccessibleName("See what's new")
         self._see_whatsnew_btn.setAccessibleDescription(
             "Open settings to view changes in this Haydar version"
         )
         self._see_whatsnew_btn.setStyleSheet(
-            "border: 1px solid rgba(99,102,241,0.5); border-radius: 4px; "
-            "padding: 2px 8px; background: transparent;"
+            f"QPushButton {{ border: 1px solid {ThemeColors.HAIRLINE_STRONG_QSS}; border-radius: 6px; "
+            f"padding: 3px 10px; background: {ThemeColors.BG_CARD}; color: {ThemeColors.TEXT_PRIMARY}; font-size: 12px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.BG_RAISED}; }}"
         )
         self._see_whatsnew_btn.clicked.connect(self._open_whats_new)
 
         self._dismiss_whatsnew_btn = QPushButton("×")
         self._dismiss_whatsnew_btn.setObjectName("dismissWhatsNewButton")
+        self._dismiss_whatsnew_btn.setCursor(Qt.PointingHandCursor)
+        self._dismiss_whatsnew_btn.setFixedSize(24, 24)
         self._dismiss_whatsnew_btn.setAccessibleName("Dismiss what's new")
-        self._dismiss_whatsnew_btn.setAccessibleDescription(
-            "Hide this version notification"
-        )
+        self._dismiss_whatsnew_btn.setAccessibleDescription("Hide this version notification")
         self._dismiss_whatsnew_btn.setStyleSheet(
-            "border: none; font-weight: bold; font-size: 16px; "
-            "padding: 0 4px; background: transparent;"
+            f"QPushButton {{ border: none; font-weight: 500; font-size: 15px; background: transparent; color: {ThemeColors.TEXT_MUTED}; border-radius: 4px; }} "
+            f"QPushButton:hover {{ background: {ThemeColors.BG_HOVER}; color: {ThemeColors.TEXT_PRIMARY}; }}"
         )
         self._dismiss_whatsnew_btn.clicked.connect(self._dismiss_whats_new)
 
-        layout.addWidget(self._whatsnew_label)
-        layout.addStretch()
+        layout.addWidget(self._whatsnew_label, 1)
         layout.addWidget(self._see_whatsnew_btn)
         layout.addWidget(self._dismiss_whatsnew_btn)
         self.container.layout().insertWidget(1, self._whatsnew_banner)
@@ -970,9 +1318,9 @@ class SearchWindow(QWidget):
         return True
 
 
-def create_search_window(config: HaydarConfig) -> SearchWindow:
+def create_search_window(config: HaydarConfig, *, store=None) -> SearchWindow:
     """Construct and wire search/settings UI inside an existing Qt application."""
-    window = SearchWindow(config)
+    window = SearchWindow(config, store=store)
 
     from haydar.ui.settings import SettingsWindow
 

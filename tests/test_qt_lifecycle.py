@@ -35,6 +35,7 @@ def _ready_config(**kwargs):
         "folders": [r"C:\Docs"],
         "folders_configured": True,
         "search_ready": True,
+        "initial_index_state": "complete",
     }
     options.update(kwargs)
     return HaydarConfig(**options)
@@ -119,6 +120,7 @@ def test_handoff_shows_search_before_closing_onboarding(qtbot, tmp_haydar):
     config = HaydarConfig(folders=[r"C:\Docs"], search_ready=False)
     order = []
     setup_window = MagicMock()
+    setup_window.verified_store = None
     setup_window.close.side_effect = lambda: order.append("close_setup")
     search_window = MagicMock()
     search_window.index_band = None
@@ -134,32 +136,120 @@ def test_handoff_shows_search_before_closing_onboarding(qtbot, tmp_haydar):
             QApplication.instance(), config, service=_service(config)
         )
         ctrl.start()
-        ctrl._on_search_ready(_ready_config())
+        ctrl._on_search_ready(_ready_config(initial_index_state="complete"))
 
     assert order == ["show_search", "close_setup"]
 
 
-# -- partial-index states ---------------------------------------------------
+def test_handoff_disables_quit_on_last_window_closed_so_tool_window_survives(
+    qtbot, tmp_haydar
+):
+    """Closing SetupWindow (Qt.Window) when only SearchWindow (Qt.Tool) exists must not quit."""
+    from PySide6.QtCore import Qt, Signal
+    from PySide6.QtWidgets import QWidget
+
+    class _FakeSetup(QWidget):
+        ready = Signal(object)
+        pause_requested = Signal()
+        pause_exit_requested = Signal()
+        resume_requested = Signal()
+
+    app = QApplication.instance()
+    previous_setting = app.quitOnLastWindowClosed()
+    try:
+        app.setQuitOnLastWindowClosed(True)
+        config = HaydarConfig(folders=[r"C:\Docs"], search_ready=False)
+
+        setup_win = _FakeSetup()
+        setup_win.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
+        setup_win.setup_thread = None
+        setup_win.worker = None
+        setup_win.verified_store = None
+        qtbot.addWidget(setup_win)
+
+        search_win = QWidget()
+        search_win.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
+        search_win.index_band = None
+        search_win.toggle = search_win.show
+        search_win._hotkey_listener = None
+        qtbot.addWidget(search_win)
+
+        about_to_quit_called = []
+        app.aboutToQuit.connect(lambda: about_to_quit_called.append(True))
+
+        with (
+            patch("haydar.ui.application.SetupWindow", return_value=setup_win),
+            patch(
+                "haydar.ui.application.create_search_window",
+                return_value=search_win,
+            ),
+        ):
+            ctrl = GuiApplicationController(app, config, service=_service(config))
+            assert app.quitOnLastWindowClosed() is False
+            ctrl.start()
+            ctrl._handoff_to_search(_ready_config(initial_index_state="complete"))
+            QApplication.processEvents()
+
+        assert not about_to_quit_called
+        assert search_win.isVisible()
+        assert not setup_win.isVisible()
+    finally:
+        app.setQuitOnLastWindowClosed(previous_setting)
+
+
+# -- strict onboarding gate (Locked Decision #1) ----------------------------
 
 
 @pytest.mark.parametrize(
-    "state", ["not_started", "running", "paused", "cancelled", "failed", "complete"]
+    "state", ["not_started", "running", "paused", "cancelled", "failed"]
 )
-def test_search_window_opens_in_every_index_state(controller, state):
-    ctrl, window = controller(_ready_config(initial_index_state=state))
+def test_incomplete_index_stays_in_onboarding(qtbot, tmp_haydar, state):
+    config = _ready_config(initial_index_state=state)
+    setup_window = MagicMock()
+    setup_window.setup_thread = None
+    setup_window.worker = None
+    with patch("haydar.ui.application.SetupWindow", return_value=setup_window):
+        ctrl = GuiApplicationController(
+            QApplication.instance(), config, service=_service(config)
+        )
+        ctrl.start()
+        assert ctrl.setup_window is setup_window
+        assert ctrl.search_window is None
+        setup_window.show.assert_called_once()
+        ctrl.shutdown()
+
+
+def test_complete_index_opens_search_window_directly(controller):
+    ctrl, window = controller(_ready_config(initial_index_state="complete"))
     ctrl.start()
 
+    assert ctrl.setup_window is None
     assert ctrl.search_window is window
     window.toggle.assert_called_once()
 
 
-def test_search_opens_before_the_initial_index_finishes(controller):
-    ctrl, window = controller(_ready_config(initial_index_state="not_started"))
-    ctrl.start()
+def test_user_paused_install_shows_resume_button_without_autostart(qtbot, tmp_haydar):
+    config = _ready_config(
+        initial_index_state="paused",
+        initial_index_pause_reason="user",
+    )
+    setup_window = MagicMock()
+    setup_window.setup_thread = None
+    setup_window.worker = None
+    service = _service(config)
+    service.start_initial_index_if_due = MagicMock()
+    service.resume_index = MagicMock()
 
-    # The window exists and is shown while the crawl is still pending.
-    assert ctrl.search_window is window
-    assert ctrl.config.initial_index_state != "complete"
+    with patch("haydar.ui.application.SetupWindow", return_value=setup_window):
+        ctrl = GuiApplicationController(
+            QApplication.instance(), config, service=service
+        )
+        ctrl.start()
+        assert ctrl.search_window is None
+        setup_window.show_resumable_pause.assert_called_once()
+        service.start_initial_index_if_due.assert_not_called()
+        service.resume_index.assert_not_called()
+        ctrl.shutdown()
 
 
 # -- status band ------------------------------------------------------------

@@ -13,7 +13,7 @@ real ``~/.haydar``.
 
 Usage::
 
-    python scripts/packaged_startup_probe.py --exe dist/haydar.exe
+    python scripts/packaged_startup_probe.py --exe dist/haydar/haydar.exe
 
 Exit code 0 means the packaged GUI starts. Any other code is a failure with the
 reason on stdout.
@@ -179,8 +179,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--exe",
-        default=str(Path("dist") / "haydar.exe"),
-        help="Path to the packaged windowed executable (default: dist/haydar.exe)",
+        default=str(Path("dist") / "haydar" / "haydar.exe"),
+        help="Path to the packaged windowed executable (default: dist/haydar/haydar.exe)",
     )
     parser.add_argument(
         "--timeout",
