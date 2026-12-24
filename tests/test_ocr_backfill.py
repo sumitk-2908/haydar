@@ -315,18 +315,22 @@ def test_the_real_extractor_bypasses_its_cache_only_for_image_refresh(tmp_haydar
     from haydar.indexer.extractors import extract
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    (CACHE_DIR / "abc123.txt").write_text("cached text", encoding="utf-8")
+    from haydar.indexer.extractors import _write_cache, extraction_hash
 
     document = tmp_haydar / "note.txt"
     document.write_text("fresh text", encoding="utf-8")
     picture = tmp_haydar / "scan.png"
     picture.write_bytes(PNG_HEADER + b"0" * 64)
 
+    text_key = extraction_hash(document)
+    image_key = extraction_hash(picture)
+    for key in (text_key, image_key):
+        _write_cache(CACHE_DIR / f"{key}.txt", "cached text", "")
     # A text file reads from the cache even when a refresh was requested: only
     # images are re-read, because only images depend on the OCR engine.
-    assert extract(document, file_hash="abc123", refresh_ocr=True).text == "cached text"
+    assert extract(document, file_hash=text_key, refresh_ocr=True).text == "cached text"
     # An image without a refresh also reads the cache — the normal fast path.
-    assert extract(picture, file_hash="abc123").text == "cached text"
+    assert extract(picture, file_hash=image_key).text == "cached text"
 
     with patch(
         "haydar.indexer.extractors._extract_image",
@@ -336,12 +340,12 @@ def test_the_real_extractor_bypasses_its_cache_only_for_image_refresh(tmp_haydar
             ocr_engine_version="tesseract-5.5.3",
         ),
     ) as ocr:
-        refreshed = extract(picture, file_hash="abc123", refresh_ocr=True)
+        refreshed = extract(picture, file_hash=image_key, refresh_ocr=True)
 
     # The refresh actually ran the engine and replaced the stale cached text.
     assert refreshed.text == "fresh ocr"
     ocr.assert_called_once()
-    assert (CACHE_DIR / "abc123.txt").read_text(encoding="utf-8") == "fresh ocr"
+    assert extract(picture, file_hash=image_key).text == "fresh ocr"
 
 
 # -- cache query ---------------------------------------------------------------

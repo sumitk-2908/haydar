@@ -55,7 +55,13 @@ if (-not $Yes) {
     if ($Host.UI.PromptForChoice("Uninstall Confirmation", "Proceed?", $choices, 0) -ne 1) { Write-Host "Uninstallation cancelled." -ForegroundColor Yellow; exit 0 }
 }
 
+$writer = $null
 try {
+    if ($dataDir) {
+        $writer = [IO.File]::Open("$dataDir.writer.lock", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+        try { $writer.Lock(0, 1) }
+        catch { throw "Haydar profile is busy. Quit Haydar from the tray or stop the watcher and retry." }
+    }
     if ($installDir -and (Test-Path -LiteralPath $installDir -PathType Container)) {
         # Prefer Inno Setup's registered uninstaller when present.
         $innoUnins = Join-Path $installDir "unins000.exe"
@@ -110,3 +116,4 @@ try {
     }
     Write-Host "Uninstallation complete." -ForegroundColor Green
 } catch { Write-Error $_; exit 1 }
+finally { if ($writer) { $writer.Dispose() } }

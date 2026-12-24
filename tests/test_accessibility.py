@@ -1,89 +1,26 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
 
 from haydar.config import HaydarConfig
 from haydar.search.hybrid import SearchResult
 from haydar.ui.results import ResultItem
 from haydar.ui.settings import SettingsWindow
-from haydar.ui.window import SearchWindow
 
 
-@pytest.mark.skip(reason="Qt 6.11 Windows accessibility bridge crashes in offscreen CI; covered by metadata and manual screen-reader checks")
-def test_search_window_accessibility(qtbot, tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        "haydar.ui.window.HybridSearch.__init__", lambda self, config: None
+@pytest.mark.parametrize("platform", ["offscreen", "windows"] if sys.platform == "win32" else ["offscreen"])
+def test_search_window_accessibility_and_keyboard(platform, tmp_path):
+    # A native Qt crash must fail this check without terminating the parent suite.
+    env = dict(os.environ, QT_QPA_PLATFORM=platform, HAYDAR_HOME=str(tmp_path))
+    checks = Path(__file__).with_name("qt_window_checks.py")
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-v", "-s", str(checks)],
+        env=env, capture_output=True, text=True, errors="replace", timeout=90,
     )
-    config = HaydarConfig(folders=[str(tmp_path)], initialized=True)
-    window = SearchWindow(config)
-    qtbot.addWidget(window)
-
-    # Check search input
-    assert window.search_input.accessibleName() == "Search query"
-    assert "search" in window.search_input.accessibleDescription().lower()
-
-    # Check window title
-    assert window.windowTitle() == "Haydar — File Search"
-
-    # Check mode button initial state
-    assert window.mode_btn.accessibleName() == "Search mode"
-    assert "Semantic" in window.mode_btn.accessibleDescription()
-
-    # Toggle mode and check dynamic text update
-    qtbot.mouseClick(window.mode_btn, Qt.LeftButton)
-    assert window.mode_btn.accessibleName() == "Search mode: Keyword"
-    assert "Keyword" in window.mode_btn.accessibleDescription()
-    qtbot.mouseClick(window.mode_btn, Qt.LeftButton)
-    assert window.mode_btn.accessibleName() == "Search mode: Semantic"
-    assert "Semantic" in window.mode_btn.accessibleDescription()
-
-    # Check scroll area
-    assert window.scroll_area.accessibleName() == "Search results area"
-
-    # Check status and skipped labels
-    assert window.status_label.accessibleName() == "Search status"
-    assert window.skipped_label.accessibleName() == "Skipped files warning"
-
-    # Check settings button
-    assert window.settings_btn.accessibleName() == "Settings"
-
-    # Check update banner buttons
-    assert window._update_label.accessibleName() == "Update available status"
-    assert window._download_btn.accessibleName() == "Download update"
-    assert window._dismiss_btn.accessibleName() == "Dismiss update"
-
-    # Check update banner dynamic text
-    window.on_update_available("1.0.0")
-    assert "1.0.0" in window._update_label.accessibleDescription()
-
-    # Check plain-text dynamic content for status
-    window.on_search_results([SearchResult(file_path="a", filename="a", folder="b", snippet="c", score=1.0, file_type=".txt", modified_time=0.0)])
-    assert window.status_label.accessibleDescription() == "1 results found"
-
-    window.on_search_error("Test error")
-    description = window.status_label.accessibleDescription()
-    assert description.startswith("Error: Test error")
-    assert "Full log:" in description
-
-    window.on_skipped_files(["file1.txt"])
-    assert "1 files skipped" in window.skipped_label.accessibleDescription()
-
-
-@pytest.mark.skip(reason="Qt 6.11 Windows accessibility bridge crashes in offscreen CI; covered by manual keyboard checks")
-def test_search_window_keyboard_controls(qtbot, tmp_path, monkeypatch):
-    monkeypatch.setattr("haydar.ui.window.HybridSearch.__init__", lambda self, config: None)
-    window = SearchWindow(HaydarConfig(folders=[str(tmp_path)], initialized=True))
-    qtbot.addWidget(window)
-    window.show()
-    window.search_input.setFocus()
-
-    qtbot.keyClick(window.search_input, Qt.Key_Tab)
-    assert QApplication.focusWidget() is window.mode_btn
-    qtbot.keyClick(window.mode_btn, Qt.Key_Space)
-    assert window.search_mode == "keyword"
-    qtbot.keyClick(window.mode_btn, Qt.Key_Tab)
-    # Hidden update controls are skipped, leaving settings reachable.
-    assert QApplication.focusWidget() is window.settings_btn
+    assert run.returncode == 0, f"{platform} exited {run.returncode}: {run.stdout} {run.stderr}"
 
 
 def test_result_item_accessibility(qtbot):
@@ -157,8 +94,6 @@ def test_settings_window_accessibility(qtbot, tmp_path):
 
     # Check plain text edit
     assert settings.excluded_edit.accessibleName() == "Excluded patterns"
-
-    # Removed crashing tests for isolation
 
 
 def test_wcag_palette_contrast_measurements():

@@ -17,8 +17,9 @@ import logging
 import signal
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QFont,
@@ -156,6 +157,7 @@ class GuiApplicationController(QObject):
     """Own all top-level windows and workers for one Qt event loop."""
 
     snapshot_received = Signal(object)
+    settings_finished = Signal(str)
 
     def __init__(
         self,
@@ -174,6 +176,7 @@ class GuiApplicationController(QObject):
         self.app.setQuitOnLastWindowClosed(False)
         self.config = config
         self.service = service or _build_service(config)
+        self._settings_queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haydar-settings")
         self.setup_window: SetupWindow | None = None
         self.search_window: SearchWindow | None = None
         self._instance_guard = instance_guard
@@ -539,7 +542,12 @@ class GuiApplicationController(QObject):
         if catch_up is not None and hasattr(catch_up, "connect"):
             catch_up.connect(self._on_catch_up_requested)
         folders_changed = getattr(window, "folders_changed_requested", None)
-        if folders_changed is not None and hasattr(folders_changed, "connect"):
+        settings = getattr(window, "_settings_window", None)
+        if settings is not None:
+            settings.managed_save = True
+            settings.save_requested.connect(self._save_settings)
+            self.settings_finished.connect(settings.finish_save)
+        elif folders_changed is not None and hasattr(folders_changed, "connect"):
             folders_changed.connect(self._on_folders_changed)
         band = getattr(window, "index_band", None)
         if band is None:
@@ -570,9 +578,20 @@ class GuiApplicationController(QObject):
             except Exception:
                 logger.exception("Could not apply folder change")
 
-        threading.Thread(
-            target=_apply, name="haydar-folder-change", daemon=True
-        ).start()
+        self._settings_queue.submit(_apply)
+
+    @Slot(object)
+    def _save_settings(self, revision) -> None:
+        def commit() -> None:
+            try:
+                self.service.apply_settings(revision)
+            except Exception as exc:
+                logger.exception("Could not apply settings")
+                self.settings_finished.emit(str(exc))
+            else:
+                self.settings_finished.emit("")
+
+        self._settings_queue.submit(commit)
 
     @Slot()
     def _start_initial_index(self) -> None:
@@ -799,6 +818,7 @@ class GuiApplicationController(QObject):
             self._subscription.cancel()
             self._subscription = None
 
+        self._settings_queue.shutdown(wait=True)
         try:
             # On timeout this leaves `running` persisted on purpose: next launch
             # recovers it to `paused` and resumes safely.
@@ -974,19 +994,38 @@ def run_gui_application(config: HaydarConfig) -> None:
     app.setQuitOnLastWindowClosed(False)
     app.setFont(QFont("Inter", 10))
 
-    guard: SingleInstanceGuard | None = None
-    if not is_probing():
-        guard = SingleInstanceGuard(server_name_for_dir(HAYDAR_DIR), parent=app)
-        if not guard.acquire():
-            logger.info("Haydar is already running; activated existing window.")
-            return
+    from contextlib import ExitStack
 
-    controller = GuiApplicationController(app, config, instance_guard=guard)
-    # Armed before start() so a probe run still ends on its own if startup
-    # raises after the windows are constructed.
-    if is_probing():
-        _run_startup_probe(app, controller)
-    controller.start()
-    app.exec()
-    if controller.interrupted:
-        raise KeyboardInterrupt
+    from haydar.ownership import ProfileBusy, profile_writer
+
+    guard = None if is_probing() else SingleInstanceGuard(server_name_for_dir(HAYDAR_DIR), parent=app)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(profile_writer("Haydar desktop"))
+        except ProfileBusy:
+            # A simultaneous launch can win the file lock just before listen().
+            import time
+
+            if guard is not None:
+                for _ in range(20):
+                    if guard.try_notify_existing():
+                        return
+                    time.sleep(0.05)
+            raise
+
+        if guard is not None:
+            if not guard.acquire():
+                return
+            stack.callback(guard.release)
+        from haydar.config import CURRENT_SCHEMA_VERSION, ConfigFormatError
+
+        config = HaydarConfig.load()
+        if config.schema_version != CURRENT_SCHEMA_VERSION:
+            raise ConfigFormatError("Incompatible index schema. Check the installed Haydar version.")
+        controller = GuiApplicationController(app, config, instance_guard=guard)
+        if is_probing():
+            _run_startup_probe(app, controller)
+        controller.start()
+        app.exec()
+        if controller.interrupted:
+            raise KeyboardInterrupt

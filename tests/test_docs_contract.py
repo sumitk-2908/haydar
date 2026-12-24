@@ -1,15 +1,4 @@
-"""User-facing documentation contract (§15 documentation, §19).
-
-§19 rejects any change that directs a normal user to `haydar-cli.exe`, pip, PATH
-edits, or a manual OCR installation. That is the easiest rule in the whole
-contract to regress, because it regresses by someone writing a helpful sentence.
-These tests read the shipped docs and fail on the specific instructions the
-contract forbids.
-
-Engineering records are deliberately out of scope: `implementation-plan.md` and
-the delivery handoff describe superseded designs, and CHANGELOG entries describe
-releases as they shipped. None of them instruct a current user.
-"""
+"""Check the current user guides against the desktop setup and release workflow."""
 
 from __future__ import annotations
 
@@ -69,11 +58,17 @@ def test_no_user_doc_makes_the_cli_the_normal_path(doc):
 
 
 def test_the_readme_leads_with_downloading_and_launching_the_app():
-    """§15: download and launch ``haydar.exe`` is the documented normal path."""
+    """Users download a package and launch its GUI with the shared runtime."""
     text = REPO_ROOT / "README.md"
     body = text.read_text(encoding="utf-8")
     quick_start = body.index("## Quick Start")
     section = body[quick_start : body.index("##", quick_start + 5)]
+    workflow = (REPO_ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+    installation = (REPO_ROOT / "docs/installation.md").read_text(encoding="utf-8")
+    for package in ("Haydar-Setup-x64.exe", "haydar-win-x64.zip"):
+        assert f"dist/{package}" in workflow
+        assert package in section
+        assert f"verify.ps1 -Path .\\{package}" in installation
     assert "haydar.exe" in section
     assert "haydar-cli.exe" not in section
 

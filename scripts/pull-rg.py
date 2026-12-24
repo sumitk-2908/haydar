@@ -18,7 +18,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from haydar.ripgrep import ensure_ripgrep, RipgrepError  # noqa: E402
+from haydar.ripgrep import RipgrepError, ensure_ripgrep  # noqa: E402
 
 
 def _update_gitignore(project_root: Path) -> None:

@@ -133,7 +133,7 @@ def main() -> None:
         run_gui_application(config)
     except KeyboardInterrupt:
         pass
-    except Exception:
+    except Exception as exc:
         with contextlib.suppress(Exception):
             logger.exception("Fatal error launching Haydar GUI")
 
@@ -143,7 +143,7 @@ def main() -> None:
         except Exception:
             log_path = "Unknown"
 
-        msg = f"A fatal error occurred while launching Haydar.\n\nFull log: {log_path}"
+        msg = f"A fatal error occurred while launching Haydar. {exc}\n\nFull log: {log_path}"
         _show_error_dialog("Haydar Fatal Error", msg)
 
         sys.exit(1)

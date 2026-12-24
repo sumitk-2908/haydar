@@ -1,19 +1,12 @@
-"""Haydar Settings dialog — exact docs/haydar-design-lab.html parity.
-
-Selected spec:
-  740px frameless rounded Split Rail card · 192px Warm Cobalt sidebar ·
-  Grouped #f7f4ee setting rows · Flat Paper inputs · Animated ToggleSwitch ·
-  Mono Nodes icons · Reset defaults ConfirmModal · ToastNotification
-"""
+"""Settings dialog for folders, search preferences, appearance and indexing."""
 
 from __future__ import annotations
 
 import copy
-import re
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QSize, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QColor, QKeyEvent
+from PySide6.QtGui import QColor, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -38,14 +31,19 @@ from PySide6.QtWidgets import (
 )
 
 from haydar.changelog import SECTION_NAMES, ChangelogEntry
-from haydar.config import HaydarConfig
+from haydar.config import ConfigFormatError, HaydarConfig, SettingsRevision
 from haydar.ocr import (
     TesseractInfo,
     TesseractStatus,
     detect_tesseract,
     get_install_instructions,
 )
-from haydar.ui.components import ConfirmModal, InfoModal, ToastNotification, ToggleSwitch
+from haydar.ui.components import (
+    ConfirmModal,
+    InfoModal,
+    ToastNotification,
+    ToggleSwitch,
+)
 from haydar.ui.icons import mono_icon
 from haydar.ui.motion import animate_window_fade_in
 from haydar.ui.theme import ThemeColors, ThemeMetrics
@@ -165,6 +163,8 @@ def _key_event_to_pynput(event: QKeyEvent) -> str | None:
 
 class SettingsWindow(QWidget):
     config_changed = Signal(HaydarConfig)
+    save_requested = Signal(object)
+    managed_save = False
     _active_ocr_jobs: set[tuple[QThread, _OcrDetectionWorker]] = set()
 
     def __init__(self, config: HaydarConfig, parent: QWidget | None = None) -> None:
@@ -224,6 +224,7 @@ class SettingsWindow(QWidget):
         rail_title.setObjectName("railTitle")
         side_layout.addWidget(rail_title)
 
+        self.tab_widget = QTabWidget()
         self._nav_buttons: list[QPushButton] = []
         nav_items = [
             ("Folders", "folder"),
@@ -246,7 +247,6 @@ class SettingsWindow(QWidget):
         side_layout.addStretch(1)
         body.addWidget(self._sidebar)
 
-        self.tab_widget = QTabWidget()
         self.tab_widget.setObjectName("settingsTabs")
         self.tab_widget.tabBar().hide()
         self.tab_widget.setDocumentMode(True)
@@ -418,6 +418,31 @@ class SettingsWindow(QWidget):
                 width: 24px;
                 background: transparent;
             }}
+            QComboBox QAbstractItemView {{
+                background-color: {ThemeColors.BG_INPUT};
+                color: {ThemeColors.TEXT_PRIMARY};
+                border: 1px solid {ThemeColors.HAIRLINE_STRONG_QSS};
+                border-radius: 8px;
+                padding: 4px;
+                outline: 0;
+                selection-background-color: {ThemeColors.ACCENT_SOFT_QSS};
+                selection-color: {ThemeColors.TEXT_PRIMARY};
+            }}
+            QComboBox QAbstractItemView::item {{
+                color: {ThemeColors.TEXT_PRIMARY};
+                background-color: transparent;
+                min-height: 28px;
+                padding: 4px 10px;
+                border-radius: 6px;
+            }}
+            QComboBox QAbstractItemView::item:hover {{
+                background-color: {ThemeColors.BG_HOVER};
+                color: {ThemeColors.TEXT_PRIMARY};
+            }}
+            QComboBox QAbstractItemView::item:selected {{
+                background-color: {ThemeColors.ACCENT_SOFT_QSS};
+                color: {ThemeColors.TEXT_PRIMARY};
+            }}
             QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus, QComboBox:focus {{
                 border: 1.5px solid {ThemeColors.ACCENT};
             }}
@@ -579,7 +604,7 @@ class SettingsWindow(QWidget):
         layout.addWidget(
             self._pane_header(
                 "Folders",
-                "Consistent warm-light controls with clear Save vs Cancel hierarchy",
+                "Choose which folders Haydar indexes and searches",
             )
         )
 
@@ -587,10 +612,6 @@ class SettingsWindow(QWidget):
         self.folders_list.setSelectionMode(QListWidget.SingleSelection)
         self.folders_list.setAccessibleName("Indexed folders")
         self.folders_list.setAccessibleDescription("List of directories to search")
-        self.folders_list.currentRowChanged.connect(
-            lambda row: self.remove_folder_btn.setEnabled(row >= 0)
-        )
-        self._populate_folders_list()
         layout.addWidget(self.folders_list, 1)
 
         add_row = QHBoxLayout()
@@ -616,6 +637,10 @@ class SettingsWindow(QWidget):
             "Remove the currently selected directory from the index"
         )
         self.remove_folder_btn.clicked.connect(self._on_remove_folder)
+        self.folders_list.currentRowChanged.connect(
+            lambda row: self.remove_folder_btn.setEnabled(row >= 0)
+        )
+        self._populate_folders_list()
 
         add_row.addWidget(self.add_path_edit, 1)
         add_row.addWidget(self.add_folder_btn)
@@ -712,7 +737,7 @@ class SettingsWindow(QWidget):
         outer.addWidget(
             self._pane_header(
                 "Search",
-                "Consistent warm-light controls with clear Save vs Cancel hierarchy",
+                "Set the default search mode, results limit, and global hotkey",
             )
         )
 
@@ -722,6 +747,43 @@ class SettingsWindow(QWidget):
         cur_mode = getattr(self.config, "default_search_mode", "semantic")
         self.default_mode_combo.setCurrentIndex(1 if cur_mode == "keyword" else 0)
         self.default_mode_combo.setFixedWidth(140)
+        combo_view = self.default_mode_combo.view()
+        combo_palette = combo_view.palette()
+        combo_palette.setColor(QPalette.Base, QColor(ThemeColors.BG_INPUT))
+        combo_palette.setColor(QPalette.Window, QColor(ThemeColors.BG_INPUT))
+        combo_palette.setColor(QPalette.Text, QColor(ThemeColors.TEXT_PRIMARY))
+        combo_palette.setColor(QPalette.WindowText, QColor(ThemeColors.TEXT_PRIMARY))
+        combo_palette.setColor(QPalette.Highlight, QColor(34, 102, 168, 26))
+        combo_palette.setColor(QPalette.HighlightedText, QColor(ThemeColors.TEXT_PRIMARY))
+        combo_view.setPalette(combo_palette)
+        combo_view.viewport().setPalette(combo_palette)
+        combo_view.setStyleSheet(
+            f"""
+            QAbstractItemView {{
+                background-color: {ThemeColors.BG_INPUT};
+                color: {ThemeColors.TEXT_PRIMARY};
+                border: 1px solid {ThemeColors.HAIRLINE_STRONG_QSS};
+                border-radius: 8px;
+                padding: 4px;
+                outline: 0;
+            }}
+            QAbstractItemView::item {{
+                color: {ThemeColors.TEXT_PRIMARY};
+                background-color: transparent;
+                min-height: 28px;
+                padding: 4px 10px;
+                border-radius: 6px;
+            }}
+            QAbstractItemView::item:hover {{
+                background-color: {ThemeColors.BG_HOVER};
+                color: {ThemeColors.TEXT_PRIMARY};
+            }}
+            QAbstractItemView::item:selected {{
+                background-color: {ThemeColors.ACCENT_SOFT_QSS};
+                color: {ThemeColors.TEXT_PRIMARY};
+            }}
+            """
+        )
         self.default_mode_combo.setAccessibleName("Default search mode")
         self.default_mode_combo.setAccessibleDescription("Mode selected when launcher opens")
 
@@ -735,7 +797,7 @@ class SettingsWindow(QWidget):
         self.limit_spin.setAccessibleDescription("Maximum number of results to display")
 
         self.debounce_spin = QDoubleSpinBox()
-        self.debounce_spin.setRange(0.05, 2.0)
+        self.debounce_spin.setRange(0.05, 60.0)
         self.debounce_spin.setSingleStep(0.05)
         self.debounce_spin.setDecimals(2)
         self.debounce_spin.setSuffix(" s")
@@ -818,7 +880,7 @@ class SettingsWindow(QWidget):
         outer.addWidget(
             self._pane_header(
                 "Appearance",
-                "Consistent warm-light controls with clear Save vs Cancel hierarchy",
+                "Adjust window visibility and opacity",
             )
         )
 
@@ -888,7 +950,7 @@ class SettingsWindow(QWidget):
         inner.addWidget(
             self._pane_header(
                 "Advanced",
-                "Consistent warm-light controls with clear Save vs Cancel hierarchy",
+                "Configure the embedding model, chunking, OCR, and exclusions",
             )
         )
 
@@ -910,7 +972,7 @@ class SettingsWindow(QWidget):
         size_lbl.setTextFormat(Qt.PlainText)
         size_lbl.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 10.5px; background: transparent;")
         self.chunk_size_spin = QSpinBox()
-        self.chunk_size_spin.setRange(50, 2000)
+        self.chunk_size_spin.setRange(1, 2000)
         self.chunk_size_spin.setSingleStep(50)
         self.chunk_size_spin.setFixedWidth(92)
         self.chunk_size_spin.setStyleSheet(f"font-family: {ThemeMetrics.FONT_MONO};")
@@ -1007,7 +1069,7 @@ class SettingsWindow(QWidget):
         layout.addWidget(
             self._pane_header(
                 "What's New",
-                "Consistent warm-light controls with clear Save vs Cancel hierarchy",
+                "See recent updates and changes in Haydar",
             )
         )
 
@@ -1200,12 +1262,18 @@ class SettingsWindow(QWidget):
         self._toast.show_message("Defaults restored (save to apply)", anchor=self)
 
     def _apply(self) -> None:
-        if not self._pending_folders:
-            QMessageBox.warning(self, "Haydar Settings", "At least one folder is required.")
+        from haydar.config import collapse_roots, valid_hotkey, validate_folder
+        try:
+            validated = collapse_roots([
+                folder if folder in self.config.folders else validate_folder(folder)
+                for folder in self._pending_folders
+            ])
+        except ValueError as exc:
+            QMessageBox.warning(self, "Haydar Settings", str(exc))
             return
 
         hotkey = self.hotkey_edit.text().strip()
-        if not re.fullmatch(r"(<\w+>|\w+)(\+(<\w+>|\w+))*", hotkey):
+        if not valid_hotkey(hotkey):
             self.hotkey_edit.setProperty("invalid", True)
             self.hotkey_edit.style().unpolish(self.hotkey_edit)
             self.hotkey_edit.style().polish(self.hotkey_edit)
@@ -1226,29 +1294,51 @@ class SettingsWindow(QWidget):
         needs_reindex = (
             self.config.embedding_model != self.model_edit.text().strip()
             or self.config.chunk_size != self.chunk_size_spin.value()
+            or self.config.chunk_overlap != self.chunk_overlap_spin.value()
         )
 
-        self.config.folders = list(self._pending_folders)
-        self.config.default_search_mode = str(self.default_mode_combo.currentData() or "semantic")
-        self.config.hotkey = hotkey
-        self.config.watcher_debounce_seconds = self.debounce_spin.value()
-        self.config.results_limit = self.limit_spin.value()
-        self.config.window_opacity = self.opacity_slider.value()
-        self.config.always_on_top = self.always_on_top_check.isChecked()
-        self.config.embedding_model = self.model_edit.text().strip()
-        self.config.chunk_size = self.chunk_size_spin.value()
-        self.config.chunk_overlap = self.chunk_overlap_spin.value()
-        self.config.excluded_patterns = [
+        draft = copy.copy(self.config)
+        self._pending_folders = validated
+        draft.folders = list(validated)
+        self._populate_folders_list()
+        draft.default_search_mode = str(self.default_mode_combo.currentData() or "semantic")
+        draft.hotkey = hotkey
+        draft.watcher_debounce_seconds = self.debounce_spin.value()
+        draft.results_limit = self.limit_spin.value()
+        draft.window_opacity = self.opacity_slider.value()
+        draft.always_on_top = self.always_on_top_check.isChecked()
+        draft.embedding_model = self.model_edit.text().strip()
+        draft.chunk_size = self.chunk_size_spin.value()
+        draft.chunk_overlap = self.chunk_overlap_spin.value()
+        draft.excluded_patterns = [
             line.strip()
             for line in self.excluded_edit.toPlainText().splitlines()
             if line.strip()
         ]
 
-        self.config.save()
+        try:
+            revision = SettingsRevision.capture(draft)
+            self._needs_reindex = needs_reindex
+            if self.managed_save:
+                self.setEnabled(False)
+                self.save_requested.emit(revision)
+                return
+            self.config.publish(revision)
+        except (ConfigFormatError, OSError, RuntimeError, ValueError) as exc:
+            self.finish_save(str(exc))
+            return
+        self.finish_save("")
+
+    @Slot(str)
+    def finish_save(self, error: str) -> None:
+        self.setEnabled(True)
+        if error:
+            QMessageBox.warning(self, "Haydar Settings", error)
+            return
         self.config_changed.emit(self.config)
         self._toast.show_message("Settings saved", anchor=self)
 
-        if needs_reindex:
+        if self._needs_reindex:
             QMessageBox.information(
                 self,
                 "Haydar Settings",
@@ -1258,7 +1348,6 @@ class SettingsWindow(QWidget):
         self.hide()
 
     def _revert(self) -> None:
-        self.config = HaydarConfig.load()
         self._pending_folders = list(self.config.folders)
         self._populate_folders_list()
 
@@ -1285,6 +1374,7 @@ class SettingsWindow(QWidget):
         if self._recording_hotkey:
             self._toggle_record_hotkey()
         self._revert()
+        self.config_changed.emit(self.config)
         self.hide()
 
     # -- frameless drag ----------------------------------------------------

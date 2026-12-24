@@ -12,11 +12,19 @@ import re
 import time
 
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor, QCursor, QFontMetrics, QPainter
+from PySide6.QtGui import (
+    QAccessible,
+    QAccessibleEvent,
+    QColor,
+    QCursor,
+    QFontMetrics,
+    QPainter,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -219,12 +227,24 @@ class ResultItem(QFrame):
         meta_col.addWidget(self.signal_bars, alignment=Qt.AlignRight)
         layout.addLayout(meta_col)
 
+        self.preview_button = QPushButton("Preview")
+        self.preview_button.setToolTip("Preview file (F3)")
+        self.preview_button.setFocusPolicy(Qt.NoFocus)
+        self.preview_button.setStyleSheet(
+            f"QPushButton {{ color: {ThemeColors.ACCENT_INK}; background: transparent;"
+            f" border: 1px solid {ThemeColors.HAIRLINE_QSS}; border-radius: 6px;"
+            " padding: 5px 8px; font-size: 12px; }"
+            f"QPushButton:hover {{ background: {ThemeColors.ACCENT_SOFT}; }}"
+        )
+        layout.addWidget(self.preview_button)
+
         self.update_result(result, query, mode=mode)
 
     def _refresh_elided_texts(self) -> None:
         """Elide filename, breadcrumb path, and snippet to prevent horizontal scroll."""
         # Available center width: total row minus margins, icon box, and right meta column.
-        avail = max(140, (self.width() if self.width() > 160 else 640) - 150)
+        width = self.width() if self.width() > 160 else 640
+        avail = max(80, width - 150 - self.preview_button.sizeHint().width() - 12)
 
         name_fm = QFontMetrics(self.filename_label.font())
         max_name_w = max(80, int(avail * 0.5))
@@ -250,6 +270,7 @@ class ResultItem(QFrame):
     def update_result(self, result: SearchResult, query: str, mode: str = "semantic") -> None:
         self.result = result
         self._query = query
+        self.preview_button.setAccessibleName(f"Preview {result.filename}")
         self._mode = mode
 
         icon_name = file_icon_name(result.file_type)
@@ -321,6 +342,8 @@ class ResultItem(QFrame):
 
 class ResultsList(QWidget):
     result_activated = Signal(str)
+    preview_requested = Signal(object, str)
+    selection_changed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -348,6 +371,7 @@ class ResultsList(QWidget):
 
         while len(self.items) < len(results):
             item = ResultItem(results[len(self.items)], query, mode=mode)
+            item.preview_button.clicked.connect(lambda checked=False, row=item: self._preview(row))
             self.items.append(item)
             self.layout.addWidget(item)
 
@@ -369,6 +393,17 @@ class ResultsList(QWidget):
 
         if animate and self.items:
             self._cascade_anims = animate_row_cascade(self.items)
+
+    def _preview(self, item: ResultItem) -> None:
+        index = self.items.index(item)
+        if index != self.selected_index:
+            self._set_selected_index(index)
+        self.preview_selected()
+
+    def preview_selected(self) -> None:
+        if self.get_selected_result() is not None:
+            item = self.items[self.selected_index]
+            self.preview_requested.emit(item.result, item._query)
 
     def get_selected_result(self) -> SearchResult | None:
         if 0 <= self.selected_index < len(self.results):
@@ -394,6 +429,7 @@ class ResultsList(QWidget):
             item = self.items[self.selected_index]
             item.set_selected(True)
             if previous != self.selected_index:
+                self.selection_changed.emit()
                 event = QAccessibleEvent(item, QAccessible.Event.Focus)
                 QAccessible.updateAccessibility(event)
 

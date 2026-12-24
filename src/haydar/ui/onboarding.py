@@ -1,12 +1,8 @@
-"""First-run Split Rail setup & onboarding UI for Haydar (Warm Cobalt, unslop).
-
-Selected spec:
-  Warm Cobalt · Split Rail Frame · Vertical Timeline · Flat Paper Inputs
-  Mono Nodes Icons · Staggered Cascade · Dark Ink Primary Buttons
-"""
+"""First-run folder selection, setup progress and resumable indexing."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -58,7 +54,12 @@ from haydar.setup import (
 )
 from haydar.ui.components import ConfirmModal, MonoCheckBox
 from haydar.ui.icons import icon_pixmap, rotated_icon_pixmap
-from haydar.ui.motion import DRAWER_MS, animate_window_fade_in, cascade_curve, prefers_reduced_motion
+from haydar.ui.motion import (
+    DRAWER_MS,
+    animate_window_fade_in,
+    cascade_curve,
+    prefers_reduced_motion,
+)
 from haydar.ui.spinner import HaydarSpinner, ShimmerProgressBar
 from haydar.ui.theme import ThemeColors, ThemeMetrics
 
@@ -1339,10 +1340,8 @@ class SetupWindow(QWidget):
     def _on_thread_finished(self) -> None:
         sender = self.sender()
         if sender is self.setup_thread and self.worker is not None:
-            try:
+            with contextlib.suppress(RuntimeError):
                 self.worker.deleteLater()
-            except RuntimeError:
-                pass
             self.worker = None
 
     # -- frameless window drag & teardown ----------------------------------

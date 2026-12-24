@@ -1,111 +1,60 @@
 # Installation
 
-## System Requirements
+Haydar targets 64-bit Windows 10 and 11. The packaged app includes its Python runtime and ripgrep. Allow space for the program, the model download and an index that grows with your files. First setup requires an internet connection.
 
-- Windows 10 or Windows 11, 64-bit.
-- 4 GB RAM minimum; 8 GB or more is recommended for larger indexes.
-- Internet access on first launch, to download the embedding model and prepare keyword search.
-- At least several hundred megabytes of free disk space for the model and index. Large corpora need additional space under `~/.haydar/`.
+## Download and run
 
-## Download and Run
+Choose one package from [GitHub Releases](https://github.com/sumitk-2908/haydar/releases). Download the matching `.sha256` file and `verify.ps1` from the same release.
 
-Download the latest release from the [GitHub Releases page](https://github.com/sumitk-2908/haydar/releases/latest):
+| Package | How to run it after verification |
+| --- | --- |
+| `Haydar-Setup-x64.exe` | Run the per-user installer, then launch **Haydar** from Start. The default location is `%LOCALAPPDATA%\Haydar`. |
+| `haydar-win-x64.zip` | Extract the entire archive into a folder and run `haydar.exe` there. |
 
-- **`Haydar-Setup-x64.exe`** — the per-user Windows installer (no admin required). Installs to `%LOCALAPPDATA%\Haydar\` with both `haydar.exe` and the optional co-located `haydar-cli.exe` sharing one fast `onedir` runtime (eliminating repeated self-extraction delays on launch).
-- `haydar-win-x64.zip` — portable archive containing the same `onedir` folder if you prefer not to run the installer.
-- Matching `.sha256` files — SHA-256 checksums for both release assets.
+Both programs, `haydar.exe` and the optional `haydar-cli.exe`, share the `_internal` directory. Keep the folder together, including when moving a portable copy.
 
-Verify the download, then run `Haydar-Setup-x64.exe` (or extract the zip and run `haydar.exe`). It performs first-run setup itself: nothing needs to be installed, and the command line is never required.
+### Verify your download
+
+The release includes `SHA256SUMS.txt` with one SHA-256 digest per package, PowerShell script and notices file. Before running a downloaded script, compare its digest with the entry for that filename on the official release.
 
 ```powershell
-.\verify.ps1                          # verifies .\haydar.exe
-.\verify.ps1 -Path .\haydar-cli.exe   # only if you also downloaded the CLI
+Get-FileHash .\verify.ps1 -Algorithm SHA256
+Get-FileHash .\Haydar-Setup-x64.exe -Algorithm SHA256
 ```
 
-The verifier must print `OK`. You can also compare a hash manually:
+If the digest differs, do not run the file. Recheck the release URL and version, download again and report persistent mismatches.
+
+Open PowerShell in the download folder. Run the command for the package you chose.
 
 ```powershell
-(Get-FileHash .\haydar.exe -Algorithm SHA256).Hash.ToLower() -eq `
-    (Get-Content .\haydar.exe.sha256).Split(' ')[0].ToLower()
+.\verify.ps1 -Path .\Haydar-Setup-x64.exe
 ```
 
-!!! warning "Unsigned executable"
-    Haydar's release EXEs are currently unsigned, so Windows SmartScreen may warn on first launch. Use **More info → Run anyway** only after verifying the published SHA-256 checksum.
+```powershell
+.\verify.ps1 -Path .\haydar-win-x64.zip
+```
 
-### PowerShell Installer
+Look for **OK**. If the check fails, stop and download the package and checksum again. You can also compare the output of `Get-FileHash .\Haydar-Setup-x64.exe -Algorithm SHA256` with the first value in the matching checksum file.
 
-The installer is optional. It exists to place Haydar on your PATH and to make upgrades transactional. Download `install.ps1` from the same release and run it from PowerShell:
+!!! warning "Unsigned packages"
+    The installer and portable executables are unsigned. Windows may display a SmartScreen warning. A matching checksum verifies that the file agrees with the published hash. It cannot establish the publisher's identity or detect replacement of both the file and its checksum.
+
+### Optional PowerShell installation
+
+The release's `install.ps1` downloads the installer and checksum, verifies the download, then runs the installer silently. It prompts before replacing an installation it finds in the default location. Use `-Version` with a release tag to select a specific build. Use `-Yes` only when you intend to skip that prompt.
 
 ```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\install.ps1
 ```
 
-The installer downloads both executables and their checksums, verifies them before installing anything, installs to `%LOCALAPPDATA%\Haydar`, and adds that directory to the user PATH. A failed installation is rolled back. Existing installations require explicit confirmation. For intentional automation, pass `-Yes`:
+## First launch and upgrades
 
-```powershell
-.\install.ps1 -Version v0.9.0 -Yes
-```
-
-!!! note "Upgrades keep your data"
-    Installing over an existing version replaces program files only. Your configured folders, index, cache, and indexing state in `%USERPROFILE%\.haydar` are preserved.
-
-## Verify an Installation
-
-Launch `haydar.exe`. The search window appearing is confirmation that setup completed.
-
-If you installed the optional CLI and want to check it, open a new PowerShell window so it receives the updated PATH:
-
-```powershell
-haydar-cli.exe --version
-haydar-cli.exe status
-```
+Open **Haydar** and follow the [quick start](quick-start.md). Settings and index data live outside the program directory in `%USERPROFILE%\.haydar`. Portable copies also use this profile by default. Quit Haydar from the system tray before replacing program files.
 
 ## Uninstall
 
-Download `uninstall.ps1` from the latest release and run it:
+- **Installer** — remove Haydar from Windows **Installed apps**.
+- **Portable ZIP** — quit Haydar and remove the extracted application folder.
+- **PowerShell** — `.\uninstall.ps1` handles the default installation and removes the watcher's Startup entry. It preserves your profile by default. The `-RemoveData` switch deletes the default profile, including the index and settings. Back up anything you need first. If both switches are supplied, `-KeepData` takes precedence.
 
-```powershell
-.\uninstall.ps1
-```
-
-The default operation removes the installed executables, checksum files, autostart script, and exact Haydar PATH entries **while preserving `~/.haydar/`** — your index and configuration survive. Use `-RemoveData` only when you explicitly want to delete them:
-
-```powershell
-.\uninstall.ps1 -RemoveData
-```
-
-`-KeepData` is a compatibility alias that takes precedence over `-RemoveData`. Noninteractive runs require `-Yes`.
-
-## Optional: Image Text Search
-
-Searching inside images is optional, and Haydar cannot set it up for you in this build: no text-recognition engine distribution currently meets its licensing and verification bar. The reasoning is recorded in [KNOWN_GAPS.md](https://github.com/sumitk-2908/haydar/blob/master/KNOWN_GAPS.md), and the licence detail in [THIRD_PARTY_NOTICES.md](https://github.com/sumitk-2908/haydar/blob/master/THIRD_PARTY_NOTICES.md).
-
-Everything else works normally. Images are remembered as they are found, so nothing is lost while image search is off.
-
-### Enabling it yourself
-
-Install the engine and Haydar picks it up on its own:
-
-1. Install **Tesseract OCR for Windows**, version 4 or newer, using the installer linked from the [Tesseract project's documentation](https://tesseract-ocr.github.io/tessdoc/Installation.html). Keep the default install location, and keep **English** selected in the language data — Haydar reads images as English.
-2. Restart Haydar.
-
-That is the whole list. Tesseract is the only thing you need to install; Haydar ships every other piece, so there is nothing to add to your PATH and no configuration to edit.
-
-Images found before you installed the engine are not lost and do not need a reindex: they stay queued, so the next indexing pass reads them. To pick them up straight away, use the **Install OCR** action the floating window shows while images are waiting — with the engine already present it skips any download and starts that catch-up immediately. Recognition always runs on your computer — your images are never uploaded.
-
-!!! note "Running from source"
-    A source install needs the OCR extra as well: `pip install -e ".[ocr]"`. The packaged `haydar.exe` already includes it, so Tesseract alone is enough there.
-
-## Install from Source
-
-A source install is useful for development or when you want to run Haydar with Python:
-
-```powershell
-git clone https://github.com/sumitk-2908/haydar.git
-cd haydar
-python -m pip install -e .[dev,ocr]
-python scripts/pull-rg.py
-```
-
-The `ocr` extra installs the Python OCR adapter, which the release executables already bundle.
+For optional image search, see [Image text search](quick-start.md#image-text-search).

@@ -4,17 +4,16 @@ from unittest.mock import patch
 import pytest
 
 from haydar.config import HaydarConfig, HaydarConfigError
-from haydar.search.hybrid import HybridSearch
+from haydar.search.hybrid import HybridSearch, SearchError
 from haydar.search.store import VectorStoreError
 
 
-def test_keyword_search_without_rg_friendly_error(caplog):
-    config = HaydarConfig()
+def test_keyword_search_without_rg_friendly_error(caplog, tmp_path):
+    config = HaydarConfig(folders=[str(tmp_path)], excluded_patterns=[])
     hybrid = HybridSearch(config)
 
-    with patch("haydar.config.get_rg_path", side_effect=HaydarConfigError("rg.exe not found")):
-        results = list(hybrid._stream_ripgrep("query", limit=10, cancel_event=None, worker=None))
-        assert len(results) == 0
+    with patch("haydar.config.get_rg_path", side_effect=HaydarConfigError("rg.exe not found")), pytest.raises(SearchError, match="rg.exe not found"):
+        hybrid.search("query", mode="keyword")
 
     assert "rg.exe not found" in caplog.text
 
@@ -49,13 +48,13 @@ def test_snippet_centering():
 
 
 def test_semantic_search_surfaces_store_error(tmp_haydar, caplog, monkeypatch):
-    config = HaydarConfig()
+    config = HaydarConfig(folders=[str(tmp_haydar.parent)])
     hybrid = HybridSearch(config)
 
     monkeypatch.setattr(HybridSearch, "store", property(lambda self: (_ for _ in ()).throw(VectorStoreError("boom"))))
 
-    results = list(hybrid.search_stream("query", mode="semantic"))
-    assert results == [[]]
+    with pytest.raises(SearchError, match="boom"):
+        hybrid.search("query")
     assert "boom" in caplog.text
 
 
@@ -66,10 +65,8 @@ def test_stream_ripgrep_process_killed_on_cancel(tmp_haydar):
     cancel_event = threading.Event()
     cancel_event.set()
 
-    gen = hybrid._stream_ripgrep("query", limit=10, cancel_event=cancel_event, worker=None)
-    results = list(gen)
-
-    assert results == []
+    events = list(hybrid.events("query", mode="keyword", cancel_event=cancel_event))
+    assert [e.status for e in events] == ["cancelled"]
 
     assert not hasattr(hybrid, "_rg_process")
 
@@ -119,8 +116,52 @@ def test_merge_and_format_edge_cases():
     assert results[0].file_path == "a.txt"
 
 
-def test_extract_snippet_from_file(tmp_path):
+def test_extract_snippet_uses_stored_passage(tmp_path):
     f = tmp_path / "test.txt"
     f.write_text("A" * 50 + "HELLO" + "B" * 50)
     snippet = HybridSearch._extract_snippet("ignore", "HELLO", max_length=10, file_path=str(f), start_char=50, end_char=55)
-    assert "HELLO" in snippet
+    assert snippet == "ignore"
+
+
+def test_hybrid_search_empty():
+    config = HaydarConfig()
+    search = HybridSearch(config)
+    results = search.search("")
+    assert len(results) == 0
+
+
+def test_keyword_search_keeps_first_match_per_path_and_limits_results(tmp_path, monkeypatch):
+    import json
+    from io import StringIO
+    from unittest.mock import Mock
+
+    def event(name, text):
+        return json.dumps({
+            "type": "match",
+            "data": {"path": {"text": str(tmp_path / name)}, "lines": {"text": text}},
+        })
+
+    process = Mock(
+        stderr=StringIO(),
+        stdout=StringIO("\n".join([
+            event("b.txt", "first hit"),
+            event("b.txt", "second hit"),
+            event("a.txt", "third hit"),
+            event("c.txt", "fourth hit"),
+        ])),
+    )
+    monkeypatch.setattr("haydar.config.get_rg_path", lambda: "rg.exe")
+    monkeypatch.setattr("subprocess.Popen", Mock(return_value=process))
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (tmp_path / name).touch()
+    process.poll.return_value = None
+    search = HybridSearch(HaydarConfig(folders=[str(tmp_path)], excluded_patterns=[]))
+    results = search.search("hit", limit=2, mode="keyword")
+
+    process.kill.assert_called_once()
+    process.wait.assert_called_once()
+    assert [(r.filename, r.snippet) for r in results] == [
+        ("b.txt", "first hit"),
+        ("a.txt", "third hit"),
+    ]
+    process.wait.assert_called_once()

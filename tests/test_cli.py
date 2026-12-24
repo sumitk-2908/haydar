@@ -6,7 +6,7 @@ from typer.testing import CliRunner
 
 from haydar.cli import app
 from haydar.config import HaydarConfig
-from haydar.indexer.engine import IndexSnapshot, JobOutcome, JobPhase
+from haydar.indexer.engine import IndexSnapshot, JobKind, JobOutcome, JobPhase
 from haydar.ocr import TesseractInfo, TesseractStatus
 
 runner = CliRunner()
@@ -112,39 +112,63 @@ def test_init_reports_each_ocr_readiness_state(tmp_path, info, expected):
     assert expected in result.stdout
 
 
-def test_cli_status():
+def test_cli_status_before_setup(tmp_haydar):
+    with patch("haydar.search.store.VectorStore") as store:
+        result = runner.invoke(app, ["status"])
+
+    assert result.exit_code == 0
+    assert "not ready yet" in result.stdout
+    store.assert_not_called()
+
+
+def test_cli_status_reports_completed_index(tmp_haydar):
+    HaydarConfig(
+        folders=[str(tmp_haydar)],
+        folders_configured=True,
+        search_ready=True,
+        initial_index_state="complete",
+    ).save()
     with (
-        patch("haydar.search.store.VectorStore") as mock_store,
-        patch("haydar.cli.HaydarConfig.load"),
+        patch("haydar.search.store.VectorStore") as store,
+        patch("haydar.cli.detect_tesseract", return_value=TesseractInfo(
+            TesseractStatus.NOT_FOUND, None, None
+        )),
     ):
-        mock_store.return_value.get_stats.return_value = {
+        store.return_value.get_stats.return_value = {
             "files_indexed": 1,
             "chunks_stored": 2,
             "db_size_bytes": 100,
         }
         result = runner.invoke(app, ["status"])
-        assert result.exit_code in (0, 1)
+
+    assert result.exit_code == 0
+    assert "complete" in result.stdout
+    assert "Database size" in result.stdout
+    store.return_value.get_stats.assert_called_once()
 
 
-def test_cli_config():
-    with patch("haydar.cli.HaydarConfig.load"):
-        result = runner.invoke(app, ["config"])
-        assert result.exit_code in (0, 1)
+def test_cli_config(tmp_haydar):
+    HaydarConfig(folders=[], chunk_size=321).save()
+    result = runner.invoke(app, ["config"])
+
+    assert result.exit_code == 0
+    assert "config.json" in result.stdout
+    assert "321 words" in result.stdout
 
 
-def test_cli_reindex():
-    with (
-        patch("haydar.cli.HaydarConfig.load") as mock_load,
-        patch("haydar.cli._ensure_ripgrep"),
-        patch("haydar.indexer.engine.IndexingEngine"),
-    ):
-        mock_config = HaydarConfig()
-        mock_config.folders = ["/fake/dir"]
-        mock_config.initialized = True
-        mock_load.return_value = mock_config
+def test_cli_reindex(tmp_haydar):
+    config = HaydarConfig(folders=[str(tmp_haydar)], search_ready=True, folders_configured=True)
+    config.save()
+    with patch("haydar.indexer.engine.IndexingEngine") as engine:
+        run_job = engine.return_value.__enter__.return_value.run_job
+        run_job.return_value = IndexSnapshot(outcome=JobOutcome.COMPLETE)
+        result = runner.invoke(app, ["reindex", "--yes"])
 
-        result = runner.invoke(app, ["reindex"])
-        assert result.exit_code in (0, 1)
+    assert result.exit_code == 0
+    run_job.assert_called_once()
+    assert run_job.call_args.kwargs["kind"] is JobKind.REBUILD
+    assert run_job.call_args.kwargs["force"] is True
+    assert HaydarConfig.load().initial_index_state == "complete"
 
 
 def _invoke_update(config: HaydarConfig, latest: str | None, *args: str):
@@ -292,3 +316,29 @@ def test_status_reports_readiness_without_requiring_a_ready_index():
     assert result.exit_code == 0
     assert "paused" in result.stdout
     assert "Watcher eligible" in result.stdout
+
+
+def test_real_keyword_cli(real_rg, tmp_path):
+    (tmp_path / "hit.txt").write_text("-needle")
+    HaydarConfig(folders=[str(tmp_path)], excluded_patterns=[], search_ready=True).save()
+    args = ["search", "-m", "keyword", "--"]
+    assert runner.invoke(app, args + ["miss"]).exit_code == 0
+    invalid = runner.invoke(app, args + ["["])
+    assert invalid.exit_code == 1 and "regex" in invalid.stdout.lower()
+    assert "hit.txt" in runner.invoke(app, args + ["-needle"]).stdout
+
+
+def test_explicit_initial_scope_and_failed_job(tmp_path, tmp_haydar):
+    selected = tmp_path / "requested"
+    selected.mkdir()
+    config, engine, patches = _init_patches(
+        tmp_path, TesseractInfo(TesseractStatus.NOT_FOUND, None, None)
+    )
+    snapshot = engine.__enter__.return_value.run_job.return_value
+    snapshot.outcome = JobOutcome.FAILED
+    snapshot.error_message = "index failure"
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        result = runner.invoke(app, ["init", "--yes", "--folders", str(selected)])
+    assert config.folders == [str(selected)]
+    assert result.exit_code == 1 and "index failure" in result.stdout
+    assert "Haydar is ready" not in result.stdout

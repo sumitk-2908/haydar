@@ -24,7 +24,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from haydar.config import DB_DIR
+from haydar.config import DB_DIR, HaydarConfig, contains
 
 logger = logging.getLogger(__name__)
 
@@ -83,13 +83,22 @@ class FileCache:
         # One connection is shared across extraction threads, so writes are
         # serialized here rather than relying on SQLite's own locking.
         self._write_lock = threading.RLock()
-        self._init_db()
+        from haydar.ownership import store_ownership
+
+        self._release = store_ownership(self, "Haydar SQLite")
+        try:
+            self._init_db()
+        except BaseException:
+            self._release()
+            raise
 
     # -- connection --------------------------------------------------------
 
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
             DB_DIR.mkdir(parents=True, exist_ok=True)
+            if not self._release.alive:
+                raise RuntimeError("Cache is closed.")
             self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             # WAL lets a reader continue while a writer commits, which is the
@@ -223,21 +232,12 @@ class FileCache:
             logger.debug("Cache generation read error: %s", e)
             return []
 
-        normalized_roots = [self._normalize(root) for root in roots]
         stale = []
         for row in cur.fetchall():
             path = row[0]
-            normalized = self._normalize(path)
-            if any(normalized.startswith(root) for root in normalized_roots):
+            if any(contains(root, path) for root in roots):
                 stale.append(path)
         return stale
-
-    @staticmethod
-    def _normalize(path: str) -> str:
-        import os
-
-        normalized = os.path.normcase(os.path.abspath(path))
-        return normalized if normalized.endswith(os.sep) else normalized + os.sep
 
     # -- reads -------------------------------------------------------------
 
@@ -270,11 +270,47 @@ class FileCache:
         cached = self.get(filepath)
         if cached is None:
             return False
+        # v1 used 32-character prefix hashes. Never trust those rows, even
+        # when timestamps and sizes have not changed.
+        if len(cached["file_hash"] or "") == 32:
+            return False
         if cached["mtime"] != mtime or cached["size"] != size:
             return False
         if (cached["disposition"] or "indexed") not in COMPLETE_DISPOSITIONS:
             return False
         return not ocr_version or (cached["ocr_engine_version"] or "") == ocr_version
+
+    def purge_scope(self, config: HaydarConfig) -> None:
+        from pathlib import Path
+
+        conn = self._get_conn()
+        after = ""
+        while rows := conn.execute(
+            "SELECT filepath FROM file_cache WHERE filepath > ? ORDER BY filepath LIMIT 256",
+            (after,),
+        ).fetchall():
+            self.remove_many([row[0] for row in rows if not config.allows(Path(row[0]), available=False)])
+            after = rows[-1][0]
+
+    def prune_unused_text(self) -> None:
+        import re
+
+        from haydar.config import CACHE_DIR
+
+        conn = self._get_conn()
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_file_hash ON file_cache(file_hash)")
+        for path in CACHE_DIR.glob("*.txt"):
+            if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{64}", path.stem):
+                continue
+            if len(path.stem) == 32 or not conn.execute(
+                "SELECT 1 FROM file_cache WHERE file_hash=? LIMIT 1", (path.stem,)
+            ).fetchone():
+                path.unlink(missing_ok=True)
+
+    def needs_verification(self) -> bool:
+        return self._get_conn().execute(
+            "SELECT 1 FROM file_cache WHERE length(file_hash)=32 LIMIT 1"
+        ).fetchone() is not None
 
     def get_all_filepaths(self) -> builtins.set[str]:
         try:
@@ -455,3 +491,4 @@ class FileCache:
             with contextlib.suppress(sqlite3.Error):
                 self._conn.close()
             self._conn = None
+        self._release()

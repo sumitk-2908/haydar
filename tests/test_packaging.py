@@ -424,11 +424,14 @@ def test_uninstall_keeps_the_profile_unless_removal_is_requested(tmp_haydar, mon
     marker = tmp_haydar / "db" / "keep-me.txt"
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("index", encoding="utf-8")
+    startup = tmp_haydar / "haydar_watcher.bat"
+    startup.touch()
 
     result = CliRunner().invoke(app, ["uninstall", "--yes"])
 
     assert result.exit_code == 0
     assert marker.is_file()
+    assert not startup.exists()
     assert tmp_haydar.is_dir()
 
 

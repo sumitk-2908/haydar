@@ -42,7 +42,7 @@ def test_importing_ui_application_does_not_load_heavy_ai_libraries():
 
 
 def test_setup_coordinator_emits_model_download_progress(tmp_haydar):
-    docs = tmp_haydar / "Documents"
+    docs = tmp_haydar.parent / "Documents"
     docs.mkdir()
     config = HaydarConfig(folders=[str(docs)])
     events: list[SetupEvent] = []
@@ -89,7 +89,7 @@ def test_setup_coordinator_emits_model_download_progress(tmp_haydar):
 
 
 def test_setup_coordinator_honours_cancel_during_model_prefetch(tmp_haydar):
-    docs = tmp_haydar / "Documents"
+    docs = tmp_haydar.parent / "Documents"
     docs.mkdir()
     config = HaydarConfig(folders=[str(docs)])
     rg = tmp_haydar / "rg.exe"
@@ -200,9 +200,9 @@ def test_setup_window_shows_download_progress_and_inline_retry(qtbot, tmp_haydar
 def test_setup_window_folder_review_persists_selection(qtbot, tmp_haydar, monkeypatch):
     import haydar.ui.onboarding as onboarding_mod
 
-    docs = tmp_haydar / "Documents"
-    desktop = tmp_haydar / "Desktop"
-    downloads = tmp_haydar / "Downloads"
+    docs = tmp_haydar.parent / "Documents"
+    desktop = tmp_haydar.parent / "Desktop"
+    downloads = tmp_haydar.parent / "Downloads"
     for p in (docs, desktop, downloads):
         p.mkdir()
         (p / "note.txt").write_text("hello", encoding="utf-8")

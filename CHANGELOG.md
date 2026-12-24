@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Use Ctrl+Tab to switch search modes. Tab and Shift+Tab move focus between controls.
+- Add a SHA-256 manifest and check the installer and extracted portable package before publishing.
+- Documented the installer and portable ZIP, first-run indexing, search modes, configuration, and developer checks.
+- Keyword search tracks matching file paths in a set to avoid scanning previous results for each match.
+
+### Fixed
+- Enter opens the current selection from the search field. Ctrl+Enter reveals it in Explorer.
+- Expose checked states for both search modes and preserve keyboard focus when choosing one.
+- Routed text previews through the search layer and clarified OCR setup instructions.
+- Corrected the configuration path and word counts in the CLI configuration summary.
+
 ## [0.8.0] - 2026-08-11
 
 ### Added

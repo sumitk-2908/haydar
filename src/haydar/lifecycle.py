@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
+from functools import wraps
 
 from haydar.config import (
+    _CONFIG_WRITE_LOCK,
     INITIAL_INDEX_STATES,
     SAFE_TERMINAL_INDEX_STATES,
     HaydarConfig,
@@ -49,6 +51,21 @@ class LifecycleTransitionError(Exception):
     """An attempt to move the lifecycle through a transition that is not defined."""
 
 
+def _persist_transition(method):
+    """Serialize mutation and save together, restoring memory on write failure."""
+    @wraps(method)
+    def persist(self, *args, **kwargs):
+        with _CONFIG_WRITE_LOCK:
+            previous = vars(self.config).copy()
+            try:
+                return method(self, *args, **kwargs)
+            except Exception:
+                self.config.__dict__.update(previous)
+                raise
+
+    return persist
+
+
 class IndexLifecycle:
     """Apply and persist first-run lifecycle transitions for one config object.
 
@@ -67,6 +84,7 @@ class IndexLifecycle:
 
     # -- readiness ---------------------------------------------------------
 
+    @_persist_transition
     def mark_search_ready(self) -> None:
         """Record that every search prerequisite was verified, then persist.
 
@@ -79,6 +97,7 @@ class IndexLifecycle:
         self._save()
         logger.info("Search readiness persisted.")
 
+    @_persist_transition
     def clear_search_ready(self, reason: str) -> None:
         """Record that a verified prerequisite or schema check has failed."""
         self.config.search_ready = False
@@ -86,6 +105,7 @@ class IndexLifecycle:
         self._save()
         logger.warning("Search readiness cleared: %s", reason)
 
+    @_persist_transition
     def mark_folders_configured(self, folders: Iterable[str]) -> None:
         """Persist the user's folder selection as explicit intent.
 
@@ -106,6 +126,7 @@ class IndexLifecycle:
     def can_transition(self, target: str) -> bool:
         return (self.state, target) in _ALLOWED_TRANSITIONS
 
+    @_persist_transition
     def transition(
         self,
         target: str,
@@ -144,8 +165,8 @@ class IndexLifecycle:
     def recover_interrupted_run(self) -> bool:
         """Convert a persisted ``running`` state into an auto-resumable pause.
 
-        A process cannot still own a crawl once a new process has loaded its
-        config, so persisted ``running`` means the previous run was interrupted.
+        The caller must hold profile ownership before deciding that a persisted
+        ``running`` state belongs to an interrupted run.
         Recording that as ``paused`` with reason ``interrupted`` distinguishes it
         from a pause the user asked for, which must not silently auto-resume.
 

@@ -60,6 +60,16 @@ class VectorStore:
     def __init__(
         self, config: HaydarConfig, allow_download: bool = True
     ) -> None:
+        from haydar.ownership import store_ownership
+
+        self._release = store_ownership(self, "Haydar semantic search")
+        try:
+            self._open(config, allow_download)
+        except BaseException:
+            self._release()
+            raise
+
+    def _open(self, config: HaydarConfig, allow_download: bool) -> None:
         self.config = config
         self._embed_lock = threading.RLock()
 
@@ -190,6 +200,24 @@ class VectorStore:
             )
             if results and results.get("ids"):
                 self.collection.delete(ids=results["ids"])
+
+    def purge_scope(self, config: HaydarConfig) -> None:
+        """Include retired vectors with no SQLite row. Deletion shifts later pages."""
+        from pathlib import Path
+
+        offset = 0
+        while True:
+            page = self.collection.get(limit=256, offset=offset, include=["metadatas"])
+            if not page["ids"]:
+                return
+            retired = []
+            for key, meta in zip(page["ids"], page["metadatas"], strict=True):
+                path = Path((meta or {}).get("file_path") or "")
+                if not config.allows(path, available=False) or len(meta.get("file_hash") or "") == 32:
+                    retired.append(key)
+            if retired:
+                self.collection.delete(ids=retired)
+            offset += len(page["ids"]) - len(retired)
 
     def query(self, query_text: str, n_results: int = 10) -> list[dict]:
         """Semantic search."""

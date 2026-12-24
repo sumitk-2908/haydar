@@ -1,10 +1,18 @@
+"""Semantic ranking and streaming keyword search over configured folders."""
+
 import logging
+import os
 import re
 import secrets
-from dataclasses import dataclass
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
-from haydar.config import HaydarConfig
+from haydar.config import HaydarConfig, identity, is_excluded, redirected
 from haydar.search.store import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -19,6 +27,21 @@ class SearchResult:
     snippet: str
     score: float
     modified_time: float
+    match_start: int | None = None
+    passage: str = ""
+
+
+class SearchError(Exception):
+    pass
+
+
+@dataclass
+class SearchEvent:
+    request_id: int | str
+    status: Literal["partial", "complete", "error", "cancelled"]
+    results: list[SearchResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    error: str = ""
 
 
 def _parse_rg_line(line: str) -> "SearchResult | None":
@@ -29,6 +52,7 @@ def _parse_rg_line(line: str) -> "SearchResult | None":
     """
     import json
     import os
+
     try:
         data = json.loads(line)
         if data.get("type") != "match":
@@ -40,30 +64,39 @@ def _parse_rg_line(line: str) -> "SearchResult | None":
         file_path = match["path"]["text"]
         lines = match["lines"]["text"]
 
-        filename = Path(file_path).name
-        folder = str(Path(file_path).parent)
-        file_type = Path(file_path).suffix
+        path = Path(file_path)
 
         try:
             mod_time = os.path.getmtime(file_path)
         except OSError:
             mod_time = 0.0
 
-        snippet = re.sub(r'\s+', ' ', lines).strip()
+        offsets = match.get("submatches") or [{"start": 0}]
+        offset = offsets[0]["start"]
+        position = len(lines.encode()[:offset].decode(errors="ignore"))
+        if position > 100:
+            lines = "..." + lines[position - 96 :]
+        snippet = re.sub(r"\s+", " ", lines).strip()
         if len(snippet) > 200:
             snippet = snippet[:200] + "..."
 
         return SearchResult(
             file_path=file_path,
-            filename=filename,
-            folder=folder,
-            file_type=file_type,
+            filename=path.name,
+            folder=str(path.parent),
+            file_type=path.suffix,
             snippet=snippet,
             score=1.0,
-            modified_time=mod_time
+            modified_time=mod_time,
+            match_start=match.get("absolute_offset", 0) + offset,
         )
     except Exception:
         return None
+
+
+def _similarity(distance: float | None) -> float:
+    """Convert cosine distance to a bounded score, treating missing distance as zero."""
+    return 1.0 if distance is None else max(0.0, min(1.0, 1.0 - distance))
 
 
 class HybridSearch:
@@ -83,153 +116,213 @@ class HybridSearch:
             self._store = VectorStore(self.config)
         return self._store
 
-    def search_stream(self, query: str, limit: int = 10, mode: str = "semantic", cancel_event=None, worker=None):
-        run_id = secrets.token_hex(4)
-        log_extra = {"run_id": run_id}
-
-        if not query or not query.strip():
-            yield []
-            return
-
-        if mode == "semantic":
-            if cancel_event and cancel_event.is_set():
-                return
-            try:
-                semantic_results = self.store.query(query, n_results=limit * 3)
-                if cancel_event and cancel_event.is_set():
-                    return
-                yield self._merge_and_format([], semantic_results, query, limit)
-            except Exception as e:
-                logger.error("Semantic search failed: %s", e, extra=log_extra)
-                if worker is not None and hasattr(worker, "error_occurred"):
-                    hint = getattr(e, "hint", None)
-                    msg = f"{e}\n{hint}" if hint else str(e)
-                    worker.error_occurred.emit(msg)
-                    return
-                yield []
-        elif mode == "keyword":
-            yield from self._stream_ripgrep(query, limit, cancel_event, worker, log_extra)
-
-    def _stream_ripgrep(self, query: str, limit: int, cancel_event, worker, log_extra=None):
-        if log_extra is None:
-            log_extra = {"run_id": secrets.token_hex(4)}
-
-        import os
-        import subprocess
-        import time
-
-        from haydar.config import HaydarConfigError, get_rg_path
-
+    def events(
+        self,
+        query: str,
+        limit: int = 10,
+        mode: str = "semantic",
+        cancel_event: threading.Event | None = None,
+        request_id: int | str | None = None,
+    ) -> Iterator[SearchEvent]:
+        token = request_id if request_id is not None else secrets.token_hex(4)
+        cancel = cancel_event or threading.Event()
+        results: list[SearchResult] = []
+        warnings: list[str] = []
         try:
-            rg_path = get_rg_path()
-        except HaydarConfigError as e:
-            logger.error(str(e), extra=log_extra)
-            if worker and hasattr(worker, 'error_occurred'):
-                worker.error_occurred.emit(str(e))
-            return
+            self.config.refresh_scope()
+            if limit < 1:
+                raise SearchError("The result limit must be positive.")
+            if query.strip() and self.config.roots() and not cancel.is_set():
+                if mode == "keyword":
+                    results, warnings = yield from self._stream_ripgrep(
+                        query, limit, cancel, token
+                    )
+                elif mode == "semantic":
+                    size = limit * 3
+                    while not cancel.is_set():
+                        rows = self.store.query(query, n_results=size)
+                        if cancel.is_set():
+                            break
+                        allowed = [
+                            r
+                            for r in rows
+                            if len((r.get("metadata") or {}).get("file_hash") or "")
+                            != 32
+                            and self.config.allows(
+                                Path((r.get("metadata") or {}).get("file_path") or "")
+                            )
+                        ]
+                        results = self._merge_and_format([], allowed, query, limit)
+                        if (
+                            len(results) >= limit
+                            or len(rows) < size
+                            or size >= max(4096, limit * 30)
+                        ):
+                            break
+                        size *= 2
+                else:
+                    raise SearchError("Unknown search mode.")
+            if not cancel.is_set():
+                self.config.refresh_scope()
+                results = [r for r in results if self.config.allows(Path(r.file_path))]
+        except Exception as exc:
+            if not cancel.is_set():
+                logger.error("Search failed: %s", exc, extra={"run_id": str(token)})
+                hint = getattr(exc, "hint", None)
+                yield SearchEvent(
+                    token, "error", error=f"{exc}\n{hint}" if hint else str(exc)
+                )
+                return
+        if cancel.is_set():
+            yield SearchEvent(token, "cancelled")
+        else:
+            yield SearchEvent(token, "complete", results, warnings)
 
+    def _stream_ripgrep(self, query, limit, cancel, token):
+        from haydar.config import HAYDAR_DIR, contains, get_rg_path
+
+        roots = [
+            root
+            for root in self.config.roots()
+            if not is_excluded(Path(root), self.config.excluded_patterns)
+            and not redirected(Path(root))
+        ]
+        if not roots:
+            return [], []
+        for root in roots:
+            if Path(root).exists() and not Path(root).is_dir():
+                raise SearchError(
+                    "A configured search folder is no longer a directory."
+                )
         args = [
-            str(rg_path),
+            str(get_rg_path()),
+            "--no-config",
             "--json",
             "--ignore-case",
-            "--max-columns", "300",
-            "--max-count", str(limit * 2),
-            query
+            "--max-count",
+            "1",
+            "--no-follow",
         ]
+        for pattern in self.config.excluded_patterns:
+            if re.fullmatch(r"\*?[\w. -]+", pattern):
+                args.extend(["--iglob", "!" + pattern])
+        for root in roots:
+            if contains(root, HAYDAR_DIR):
+                relative = HAYDAR_DIR.relative_to(root).as_posix()
+                args.extend(["--iglob", "!/" + relative + "/**"])
+        args.extend(["-e", query, "--", *roots])
+        process = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        assert process.stdout is not None and process.stderr is not None
+        stderr = process.stderr
+        diagnostics: list[str] = []
+        done = threading.Event()
 
-        for folder in self.config.folders:
-            args.append(folder)
+        def drain():
+            diagnostics.append(stderr.read(4096))
+            while stderr.read(4096):
+                pass
 
+        def interrupt():
+            # stdout can block indefinitely before the first match.
+            while not done.wait(0.05):
+                if cancel.is_set():
+                    process.kill()
+                    return
+
+        reader = threading.Thread(target=drain)
+        monitor = threading.Thread(target=interrupt)
+        results = []
+        seen: set[str] = set()
+        last = time.monotonic()
+        code = 0
         try:
-            process = subprocess.Popen(
-                args,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-            )
-
-            if worker:
-                worker.rg_process = process
-
-            skipped = []
-            import threading
-            def read_stderr():
-                if process.stderr:
-                    for line in process.stderr:
-                        line = line.strip()
-                        if line:
-                            skipped.append(line)
-
-            stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-            stderr_thread.start()
-
-            results = []
-            last_flush = time.time()
-
-            if process.stdout is None:
-                return
-
+            reader.start()
+            monitor.start()
             for line in process.stdout:
-                if cancel_event and cancel_event.is_set():
+                if cancel.is_set():
                     break
-
-                if not line.strip():
-                    continue
-
                 result = _parse_rg_line(line)
-                if result and not any(r.file_path == result.file_path for r in results):
-                    results.append(result)
-
-                now = time.time()
-                if (len(results) % 25 == 0 or (now - last_flush) > 0.150) and results:
-                    yield list(results)[:limit]
-                    last_flush = now
-
-            if results and not (cancel_event and cancel_event.is_set()):
-                yield list(results)[:limit]
-
-            if cancel_event and cancel_event.is_set():
+                if not result or identity(result.file_path) in seen:
+                    continue
+                if not self.config.allows(Path(result.file_path)):
+                    continue
+                seen.add(identity(result.file_path))
+                results.append(result)
+                if len(results) >= limit:
+                    break
+                if len(results) % 25 == 0 or time.monotonic() - last > 0.15:
+                    yield SearchEvent(token, "partial", results.copy())
+                    last = time.monotonic()
+            else:
+                code = process.wait()
+        finally:
+            done.set()
+            if process.poll() is None:
                 process.kill()
             process.wait()
-            stderr_thread.join(timeout=1.0)
-            if skipped and worker and hasattr(worker, 'skipped_files'):
-                worker.skipped_files.emit(skipped)
+            for thread in (monitor, reader):
+                if thread.ident is not None:
+                    thread.join()
+            process.stdout.close()
+            stderr.close()
+        warnings = "".join(diagnostics).strip().splitlines()
+        if not cancel.is_set() and len(results) < limit and code not in (0, 1):
+            if code != 2 or not results:
+                raise SearchError(
+                    "\n".join(warnings) or f"ripgrep exited with code {code}"
+                )
+            if not warnings:
+                warnings.append("Some paths could not be searched.")
+        return results, warnings
 
-        except Exception as e:
-            logger.error("Ripgrep execution failed: %s", e, extra=log_extra)
+    def search_stream(
+        self, query: str, limit: int = 10, mode: str = "semantic", cancel_event=None
+    ):
+        """List-batch adapter for benchmark callers."""
+        for event in self.events(query, limit, mode, cancel_event):
+            if event.status == "error":
+                raise SearchError(event.error)
+            if event.status != "cancelled":
+                yield event.results
 
-    def search(self, query: str, limit: int = 10, mode: str = "semantic") -> list[SearchResult]:
-        results = []
-        for res in self.search_stream(query, limit=limit, mode=mode):
-            results = res
+    def search(
+        self, query: str, limit: int = 10, mode: str = "semantic"
+    ) -> list[SearchResult]:
+        results: list[SearchResult] = []
+        for batch in self.search_stream(query, limit, mode):
+            results = batch
         return results
 
-    def _merge_and_format(self, keyword_results, semantic_results, query: str, limit: int) -> list[SearchResult]:
+    def _merge_and_format(
+        self, keyword_results, semantic_results, query: str, limit: int
+    ) -> list[SearchResult]:
         combined = {}
 
         for r in semantic_results:
             if not r.get("id"):
                 continue
-            distance = r.get("distance")
-            if distance is None:
-                distance = 0.0
-            score = max(0.0, min(1.0, 1.0 - distance))
+            score = _similarity(r.get("distance"))
             r["_score"] = score
             combined[r["id"]] = r
 
         for r in keyword_results:
             if not r.get("id"):
                 continue
-            distance = r.get("distance")
-            if distance is None:
-                distance = 0.0
-            score = max(0.0, min(1.0, 1.0 - distance))
+            score = _similarity(r.get("distance"))
 
             if r["id"] in combined:
-                combined[r["id"]]["_score"] = min(1.0, combined[r["id"]]["_score"] * 1.1)
+                combined[r["id"]]["_score"] = min(
+                    1.0, combined[r["id"]]["_score"] * 1.1
+                )
             else:
                 r["_score"] = score
                 combined[r["id"]] = r
@@ -241,11 +334,17 @@ class HybridSearch:
             if not file_path:
                 continue
 
+            file_path = identity(file_path)
             current_score = r["_score"]
-            if file_path not in best_per_file or current_score > best_per_file[file_path]["_score"]:
+            if (
+                file_path not in best_per_file
+                or current_score > best_per_file[file_path]["_score"]
+            ):
                 best_per_file[file_path] = r
 
-        sorted_results = sorted(best_per_file.values(), key=lambda x: x["_score"], reverse=True)
+        sorted_results = sorted(
+            best_per_file.values(), key=lambda x: x["_score"], reverse=True
+        )
         top_results = sorted_results[:limit]
 
         final_results = []
@@ -258,43 +357,37 @@ class HybridSearch:
             document = r.get("document", "")
 
             start_char = meta.get("start_char")
-            end_char = meta.get("end_char")
+            snippet = self._extract_snippet(document, query)
 
-            snippet = self._extract_snippet(document, query, file_path=file_path, start_char=start_char, end_char=end_char)
-
-            final_results.append(SearchResult(
-                file_path=file_path,
-                filename=filename,
-                folder=str(Path(file_path).parent),
-                file_type=file_type,
-                snippet=snippet,
-                score=r["_score"],
-                modified_time=float(modified_time)
-            ))
+            final_results.append(
+                SearchResult(
+                    file_path=file_path,
+                    filename=filename,
+                    folder=str(Path(file_path).parent),
+                    file_type=file_type,
+                    snippet=snippet,
+                    score=r["_score"],
+                    modified_time=float(modified_time),
+                    match_start=start_char,
+                    passage=document[:100],
+                )
+            )
 
         return final_results
 
     @staticmethod
-    def _extract_snippet(document: str, query: str, max_length: int = 200, file_path: str | None = None, start_char: int | None = None, end_char: int | None = None) -> str:
+    def _extract_snippet(
+        document: str,
+        query: str,
+        max_length: int = 200,
+        file_path: str | None = None,
+        start_char: int | None = None,
+        end_char: int | None = None,
+    ) -> str:
         snippet_text = document
 
-        if file_path and start_char is not None and end_char is not None:
-            try:
-                padding = max_length // 2
-                read_start = max(0, start_char - padding)
-                read_end = end_char + padding
-
-                with open(file_path, encoding="utf-8", errors="ignore") as f:
-                    f.seek(read_start)
-                    context_text = f.read(read_end - read_start)
-
-                if context_text.strip():
-                    snippet_text = context_text
-            except Exception:
-                pass
-
         # Clean up whitespace
-        snippet_text = re.sub(r'\s+', ' ', snippet_text).strip()
+        snippet_text = re.sub(r"\s+", " ", snippet_text).strip()
         if not snippet_text:
             return ""
 

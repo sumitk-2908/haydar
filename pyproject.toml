@@ -32,16 +32,20 @@ dependencies = [
     "rich>=13.0.0",
     "chromadb>=1.5,<2",
     "sentence-transformers>=3,<6",
+    "huggingface-hub",
+    "tqdm",
     "pypdf>=4.0.0",
     "python-docx>=1.1.0",
     "watchdog>=4.0.0",
     "chardet>=5.0.0",
     "pynput>=1.7.6",
     "PySide6>=6.6.0",
+    "shiboken6",
     "packaging",
 ]
 
 [project.optional-dependencies]
+docs = ["mkdocs-material>=9,<10"]
 ocr = [
     "pytesseract>=0.3.10",
     "Pillow>=10.0.0",
@@ -63,12 +67,21 @@ haydar-ui = "haydar.cli:launch_ui"
 
 [project.urls]
 Homepage = "https://github.com/sumitk-2908/haydar"
-Documentation = "https://haydar.dev"
+Documentation = "https://sumitk-2908.github.io/haydar/"
 Repository = "https://github.com/sumitk-2908/haydar"
 Issues = "https://github.com/sumitk-2908/haydar/issues"
 
 [tool.hatch.version]
 path = "src/haydar/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+# Keep local design tools and private evaluation notes out of published archives.
+exclude = [
+    "/.agents/skills",
+    "/docs/haydar-design-lab.html",
+    "/docs/haydar-test-query-benchmark.md",
+    "/docs/implementation-plan.md",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/haydar"]
@@ -84,7 +97,7 @@ packages = ["src/haydar"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "--hypothesis-seed=0"
-markers = ["slow: large corpus tests (opt-in via pytest -m slow)"]
+markers = ["slow: large corpus tests (run separately in nightly CI)"]
 
 [tool.mypy]
 ignore_missing_imports = true

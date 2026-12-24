@@ -1,92 +1,72 @@
-# Quick Start
+# Quick start
 
-## 1. Download and Launch
+## Choose folders and finish setup
 
-Download `haydar.exe` from the [latest release](https://github.com/sumitk-2908/haydar/releases/latest), [verify it](installation.md#download-and-run), and run it.
+[Install Haydar or extract the portable ZIP](installation.md#download-and-run), then run `haydar.exe`.
 
-There is no setup command. Haydar prepares itself on first launch:
+1. Open **Folders to search** to review the selection. On a fresh profile, Haydar selects **Documents** if it can find it. You can include Desktop, Downloads or another folder.
+2. Haydar checks keyword search, downloads the embedding model if needed, indexes the selected files and warms up search. The floating window opens after this initial setup finishes.
+3. To stop during indexing, select **Pause** and wait for **Setup paused**. Choose **Resume Setup** to continue, or **Close** and resume on the next launch. Completed batches stay on disk.
 
-- It selects your **Documents** folder by default. **Desktop**, **Downloads**, and custom folders are opt-in inside the setup window.
-- It downloads the embedding model (about 80 MB, once, with live progress) and prepares keyword search.
-- It indexes your chosen folders and warms up the search engine once, then opens the search window ready for sub-second queries.
+After setup, the background watcher picks up changes while Haydar is running. Open **Settings → Folders** to change the selection. **Save changes** schedules another crawl.
 
-!!! tip "Add more folders later"
-    Open **Settings** to add or remove folders at any time. Saving folder changes triggers indexing automatically.
+## Try both search modes
 
-## 2. Pause & Resume Anytime
+Save a text file containing *Keep edits in a local queue when the network drops* in a watched folder. Give the watcher time to index it.
 
-First-time setup runs inside a single animated window:
+- In **Semantic**, try `working without internet`. This mode ranks indexed passages by similarity, so the words in the query can differ from the text on disk.
+- Switch to **Keyword** and enter `local queue`. This mode searches files directly with ripgrep. It ignores letter case and accepts regular expressions. To search for a literal period, use `\.`.
 
-- Live MB/percentage progress during model download and honest ETA once indexing commits two or more batches.
-- Click **Pause & Exit** at any time during indexing; saved work is preserved on disk.
-- On the next launch, click **Resume Setup** to pick up where you left off without redoing finished files.
-- After setup finishes, the file watcher keeps the index current in the background.
+Keyword search does not query the text extracted from PDFs, Word documents or images. Use Semantic for that content. Both modes honor folder and filename exclusions. Index size limits apply to Semantic. Keyword also follows ripgrep's hidden-file and ignore rules.
 
-## 3. Open the Floating Search
+## Navigate and preview
 
-Press:
+| Shortcut | Action |
+| --- | --- |
+| **Ctrl+Space** | Show or hide Haydar with the default global shortcut. |
+| **↑** or **↓** | Select the previous or next result. |
+| **F3** | Toggle the selected file's preview. |
+| **Ctrl+Tab** | Switch between Keyword and Semantic. |
+| **Tab** or **Shift+Tab** | Move focus forward or backward between controls. |
+| **Space** | Activate a focused button or insert a space in the query. |
+| **Enter**, **Numpad Enter** or **Double-click** | Open a result with its Windows application. |
+| **Ctrl+Enter** | Select the file in Explorer. |
+| **Ctrl+,** | Open Settings. |
+| **Esc** | Close the preview first, then hide the search window. |
 
-```text
-Ctrl+Space
-```
+Click **Preview** on a result to open a read-only pane on the right. Drag the divider to resize it. Click another row or use the arrow keys in the results list to switch files. PDF and DOCX previews show extracted text. Long text previews are truncated and documents over 20 MiB exceed the preview limit. Choose **Open file** to see the original.
 
-The Haydar search window appears on the monitor containing the pointer, with focus in the query field. Press `Esc` to hide it.
+To stop the app and its watcher, choose **Quit** from the system tray.
 
-## 4. Search
+## Image text search
 
-Type a concept rather than only a filename, for example:
+Automatic installation of the OCR engine is **not available in this build**. Image recognition is optional. Your images are never uploaded for recognition.
 
-```text
-quarterly budget projections
-```
+1. Follow the [Tesseract installation guide](https://tesseract-ocr.github.io/tessdoc/Installation.html) for Windows. Use Tesseract 4 or newer with English language data and the default installation location.
+2. Quit Haydar from the tray and reopen it. Check **Settings → Advanced** for OCR readiness.
+3. Previously deferred images can be processed on the next indexing pass without a full reindex. If the status band shows **Install OCR** after you have installed the engine, that action can detect it and start the image catch-up.
 
-Semantic mode returns files related to the meaning of the query. Toggle to keyword mode when you need an exact text match.
+## Optional command line
 
-## 5. Open a Result
-
-Use the arrow keys to select a result and press `Enter` to open it with the Windows default application. Press `Esc` to hide the search window.
-
-## Optional: Image Text Search
-
-Automatic setup of the text-recognition engine is **not available in this build** — no engine distribution currently meets Haydar's licensing and verification bar. See [KNOWN_GAPS.md](https://github.com/sumitk-2908/haydar/blob/master/KNOWN_GAPS.md). Haydar will, however, use an engine you install yourself.
-
-Until you do, images are remembered as they are found, so nothing is lost.
-
-### Enabling it
-
-1. Install **Tesseract OCR for Windows, v4 or newer, including English language data**, using the installer linked from the Tesseract project's own documentation. Accept the default location and leave English selected. Tesseract is the only thing you need; Haydar bundles the rest.
-2. Restart Haydar. It checks the standard locations under `Program Files` and `%LOCALAPPDATA%\Programs` automatically, so there is nothing to configure.
-3. Images found before then stay queued, so the next indexing pass reads them — nothing is lost and no reindex is needed. To pick them up straight away, use the **Install OCR** action shown while images are waiting; with the engine already installed it skips any download and starts that catch-up immediately.
-
-Images found after that are recognized automatically. Recognition runs entirely on your computer and your images are never uploaded.
-
-`haydar-cli.exe ocr status` reports what is still missing if image results do not appear.
-
-## Optional: The Command Line
-
-`haydar-cli.exe` is an expert interface for automation and scripting, over the same engine as the application. It is never required — not for setup, OCR, recovery, or anything else.
+For automation, open PowerShell in the installation or extracted folder. Run the following commands individually after setup.
 
 ```powershell
-haydar-cli.exe status
-haydar-cli.exe search "quarterly budget projections"
-haydar-cli.exe search "TODO" --mode keyword --limit 20
-haydar-cli.exe reindex
-haydar-cli.exe config
-haydar-cli.exe update-check
-haydar-cli.exe ocr status
+.\haydar-cli.exe status
+.\haydar-cli.exe search "working without internet"
+.\haydar-cli.exe search "local queue" --mode keyword --limit 20
+.\haydar-cli.exe config
+.\haydar-cli.exe ocr status
 ```
 
-- `status` shows readiness, indexing state, and indexed file and chunk counts.
-- `search` queries from a terminal; a result shows the filename, folder, snippet, and score.
-- `reindex` rebuilds the index after model, chunking, or exclusion changes.
-- `config` displays or updates configuration.
-- `update-check` checks GitHub Releases for a newer version.
-- `ocr status` reports whether image text search is available.
+Use `ocr backfill` to process deferred images with a working engine. The `update-check` command queries GitHub Releases. Use `--help` on a command to see its options.
 
 ## Troubleshooting
 
-- **Setup could not download the model:** Reconnect to the internet and launch Haydar again. It retries automatically and keeps everything it already verified.
-- **Indexing stopped:** The status band explains why and offers **Retry** or **Resume**. Search continues to cover the files already indexed.
-- **Searches return nothing:** Confirm your folders in Settings. If the index itself looks wrong, use **Rebuild index** there.
-- **`Ctrl+Space` does not work:** Another application may have reserved the hotkey. Change it in Settings.
-- Full diagnostic logs are stored at `~/.haydar/logs/haydar.log`.
+| Symptom | What to check |
+| --- | --- |
+| Model download stopped | Reconnect to the internet and select **Retry**. Use **View log** for details. |
+| Missing results | Check **Settings → Folders**, the selected search mode and the [indexing limits](configuration.md). |
+| Background indexing stopped | Use **Resume** for a paused job or **Retry** for a failed job when offered in the status band. |
+| Shortcut conflict | Open Haydar from the system tray and change the hotkey in **Settings → Search**. |
+
+Diagnostic logs are in `%USERPROFILE%\.haydar\logs\haydar.log` by default.

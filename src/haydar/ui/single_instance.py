@@ -56,7 +56,9 @@ class SingleInstanceGuard(QObject):
         server.newConnection.connect(self._on_new_connection)
         if not server.listen(self.server_name):
             # Another process may have won the race.
-            return not self.try_notify_existing()
+            if self.try_notify_existing():
+                return False
+            raise RuntimeError(f"Cannot start Haydar activation server: {server.errorString()}")
         self._server = server
         return True
 

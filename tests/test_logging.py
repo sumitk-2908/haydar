@@ -43,18 +43,7 @@ def test_run_id_is_unique_per_search(monkeypatch) -> None:
 
     config = HaydarConfig(folders=[], initialized=True)
     search = HybridSearch(config)
-    observed = []
-
-    def capture(query, limit, cancel_event, worker, log_extra: dict[str, str] | None = None):
-        if log_extra is None:
-            raise AssertionError("run_id metadata was not provided")
-        observed.append(log_extra["run_id"])
-        return
-        yield  # Keep this a generator function.
-
-    monkeypatch.setattr(search, "_stream_ripgrep", capture)
-    list(search.search_stream("one", mode="keyword"))
-    list(search.search_stream("two", mode="keyword"))
+    observed = [next(search.events(query, mode="keyword")).request_id for query in ("one", "two")]
 
     assert len(observed) == 2
     assert observed[0] != observed[1]

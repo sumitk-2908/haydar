@@ -1,14 +1,12 @@
 # Performance
 
-Haydar includes a reproducible benchmark harness for indexing throughput, memory,
-database size, and semantic first-result latency. This page intentionally does
-not publish an unverified performance claim: run the real-store matrix on the
-release hardware and commit its generated JSON before replacing the pending
-cells below.
+Use the benchmark harness to measure indexing time, memory, database size and
+semantic query latency. The historical runs below document tuning decisions.
+They do not establish a latency guarantee for this checkout.
 
 ## Benchmark modes
 
-[`scripts/bench_index.py`](../scripts/bench_index.py) has two explicit modes:
+[`scripts/bench_index.py`](https://github.com/sumitk-2908/haydar/blob/master/scripts/bench_index.py) has two explicit modes:
 
 - **Mocked store** (the default) measures filesystem crawl, extraction, chunking,
   and batching. It excludes embeddings and ChromaDB writes, so its output must
@@ -21,9 +19,9 @@ Peak RSS is sampled every 20 ms with `psutil` when available. If `psutil` is not
 installed, the script labels the value as Python heap measured by `tracemalloc`;
 that fallback is not comparable to process RSS.
 
-## Required release environment
+## Historical test environment
 
-Record these values with every published run:
+The earlier tuning runs recorded the following environment. Include the same details with any new results.
 
 | Property | Value |
 |----------|-------|
@@ -45,18 +43,20 @@ corpora as though corpus size were the only variable.
 Install the project and optional RSS sampler in a clean environment:
 
 ```powershell
-pip install -e .[dev,ocr]
-pip install psutil
+python -m pip install -e ".[dev,ocr]"
+python -m pip install psutil
 ```
 
-Run the pipeline-only matrix for 10,000 generated files. Repeat each command for
-batch sizes `100`, `250`, `500`, `1000`, and `2000`:
+Start with a small pipeline check. The generator creates random text files
+from 1 KiB to 512 KiB each, so a large matrix can use substantial space.
 
 ```powershell
-python scripts/bench_index.py --store mocked --files 10000 `
-  --embedding-batch-size 100 --repeat 3 `
-  --output benchmark-mocked-100.json
+python scripts/bench_index.py --store mocked --files 10 --repeat 1
 ```
+
+For a larger comparison, vary the batch target across 64, 128 and 256.
+The engine caps its ramp at 256, so higher values do not test a higher
+steady-state target. A single large file may exceed that target.
 
 Run the publishable end-to-end matrix against a read-only corpus. The data
 directory must be dedicated to benchmarking; each repeat clears its database and
@@ -67,7 +67,7 @@ python scripts/bench_index.py --store real `
   --corpus C:\benchmarks\haydar-corpus-10000 `
   --data-dir C:\benchmarks\haydar-data `
   --queries C:\benchmarks\queries.txt `
-  --embedding-batch-size 1000 --repeat 3 `
+  --embedding-batch-size 256 --repeat 3 `
   --output benchmark-real-10000.json
 ```
 
@@ -78,14 +78,14 @@ configuration, methodology, and every raw run. Publish medians from the raw runs
 retain the JSON as release evidence.
 
 !!! warning "Isolated data directory"
-    Never point `--data-dir` at a normal `~/.haydar` directory. Real mode deletes
+    Never point `--data-dir` at a normal `~/.haydar` directory. Both modes clear
     the benchmark directory's `db` and `cache` children between repeats. The
     script rejects a data directory that contains, or is contained by, the
     corpus. A user-provided corpus is never modified or deleted.
 
 ## Indexing results
 
-Phase 0 empirical baseline measured on this machine (`Intel64 Family 6 Model 186 Stepping 2`, 12 logical CPUs, 15.6 GB RAM, Python 3.12.10, CPU only, `all-MiniLM-L6-v2`). Each configuration ran in its own isolated subprocess so ChromaDB HNSW mmaps and cold-start RSS did not contaminate subsequent runs.
+Historical measurements from the original test machine (`Intel64 Family 6 Model 186 Stepping 2`, 12 logical CPUs, 15.6 GB RAM, Python 3.12.10, CPU only, `all-MiniLM-L6-v2`). Each configuration ran in its own isolated subprocess so ChromaDB HNSW mmaps and cold-start RSS did not contaminate subsequent runs.
 
 ### Phase 0 batch-size sweep (real store, 200 synthetic docs, ~1.6 KB avg, 223 chunks, 8 workers)
 
@@ -109,43 +109,30 @@ Phase 0 empirical baseline measured on this machine (`Intel64 Family 6 Model 186
 
 **Chosen Phase 0 defaults:** ramp embedding batches `64 → 128 → 256` (steady-state cap `256`, no throughput gain at `1000` and faster first commits/ETA) and cap extraction workers at `min(4, max(1, os.cpu_count() or 1))` (fastest extraction and ~214 MB lower peak RSS than 16 threads).
 
-### Mocked pipeline, 10,000 files
+### Mocked pipeline, 1,000 files
 
 The 1,000-file default-generator (`~256 KB` random text, 76,824 chunks) probe measured `50.19 s`, `481.9 MB` peak RSS, `19.9 files/s`, `4.96 MB/s` (`batch_size=128`, 1 repeat). The full 10,000-file 3-repeat matrix remains pending.
 
-| Batch size | Median wall time (s) | Peak RSS (MB) | Files/s | MB/s |
-|------------|----------------------|---------------|---------|------|
-| 100 | Pending | Pending | Pending | Pending |
-| 250 | Pending | Pending | Pending | Pending |
-| 500 | Pending | Pending | Pending | Pending |
-| 1000 | Pending | Pending | Pending | Pending |
-| 2000 | Pending | Pending | Pending | Pending |
-
 ### Real end-to-end indexing
 
-| Corpus | Median wall time (s) | Files/min | Peak RSS (MB) | Index size (MB) |
+| Corpus | Wall time (s) | Files/min | Peak RSS (MB) | Index size (MB) |
 |--------|----------------------|-----------|---------------|-----------------|
 | 1,000 realistic docs (1.5 KB avg, 1,092 chunks, 1 run) | 87.39 | 686.6 | 843.0 | 18.84 |
-| 5,000 files | Pending | Pending | Pending | Pending |
-| 10,000 files | Pending | Pending | Pending | Pending |
 
 ## Semantic search latency
 
 Latency is measured inside the process from calling semantic search until the
-first non-empty result batch. The first query is reported as cold. The harness
+first non-empty result batch. The first query is labelled cold within the same process after indexing. It does not measure application startup. The harness
 then reports median and p95 across 30 warm queries. This excludes UI typing and
 debounce time and fails the run if any benchmark query returns no result.
 
 | Corpus | Cold first result (ms) | Warm median (ms) | Warm p95 (ms) | Idle search RSS (MB) | Queries |
 |--------|-------------------------|------------------|---------------|----------------------|---------|
 | 1,000 realistic docs (1,092 chunks, 1 run) | 20.9 | 13.2 | 17.0 | 649.9 | `DEFAULT_QUERIES` (5 cycled to 31) |
-| 5,000 files | Pending | Pending | Pending | Pending | Pending query file |
-| 10,000 files | Pending | Pending | Pending | Pending | Pending query file |
 
 ## Publication rule
 
-Do not use the mocked pipeline table to claim sub-second search, embedding
-throughput, or end-to-end memory usage. Update the README's performance statement
-only after the real 10,000-file row is populated from committed benchmark JSON.
-The statement must name the measured latency statistic, corpus size, CPU, RAM,
-and link back to this methodology.
+Reserve claims about end-to-end throughput, memory or latency for runs with
+the real store. Before publishing a speed claim in the README, commit the
+benchmark JSON for the 10,000-file run. Report the latency statistic, corpus
+size, CPU and RAM alongside a link to this methodology.

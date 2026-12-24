@@ -10,11 +10,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields
+from copy import copy
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,18 +45,13 @@ def _resolve_haydar_dir() -> Path:
     override = os.environ.get(HOME_ENV_VAR, "").strip()
     if not override:
         return Path.home() / ".haydar"
-    return Path(override).expanduser()
+    return Path(override).expanduser().resolve()
 
 
 HAYDAR_DIR = _resolve_haydar_dir()
 CONFIG_PATH = HAYDAR_DIR / "config.json"
 DB_DIR = HAYDAR_DIR / "db"
 LOG_DIR = HAYDAR_DIR / "logs"
-
-def get_log_path() -> Path:
-    """Return the path to the main Haydar log file."""
-    return LOG_DIR / "haydar.log"
-
 MODELS_DIR = HAYDAR_DIR / "models"
 CACHE_DIR = HAYDAR_DIR / "cache"
 RIPGREP_DIR = HAYDAR_DIR / "bin"
@@ -67,6 +64,20 @@ OCR_DIR = HAYDAR_DIR / "ocr"
 OCR_VERSIONS_DIR = OCR_DIR / "versions"
 OCR_STAGING_DIR = OCR_DIR / "staging"
 OCR_CURRENT_POINTER = OCR_DIR / "current.json"
+
+
+def get_log_path() -> Path:
+    """Return the path to the main Haydar log file."""
+    return LOG_DIR / "haydar.log"
+
+
+def get_watcher_startup_path() -> Path:
+    """Return the per-user Startup script shared by watch and uninstall."""
+    return (
+        Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows"
+        / "Start Menu" / "Programs" / "Startup" / "haydar_watcher.bat"
+    )
+
 
 # DB Schema Version (increment when changing schema/chunk sizes that require reindex)
 CURRENT_SCHEMA_VERSION = 1
@@ -101,6 +112,10 @@ PAUSE_REASONS: frozenset[str] = frozenset({
     "user",        # explicit user request; requires explicit Resume
     "interrupted", # prior process ended while running; auto-resumes
 })
+
+
+def valid_hotkey(value: str) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"(<\w+>|\w+)(\+(<\w+>|\w+))*", value))
 
 
 class ConfigFormatError(Exception):
@@ -298,7 +313,7 @@ class HaydarConfig:
     embedding_model: str = "all-MiniLM-L6-v2"
 
     # Chunk settings
-    chunk_size: int = 500  # tokens (approximate by words)
+    chunk_size: int = 500  # words
     chunk_overlap: int = 50
 
     # Batching settings for embedding
@@ -326,6 +341,7 @@ class HaydarConfig:
 
     # Config file format version, independent of ``schema_version``.
     config_format_version: int = CONFIG_FORMAT_VERSION
+    settings_revision: int = 0
 
     # Setup lifecycle. These are the only inputs to GUI launch decisions.
     folders_configured: bool = False
@@ -346,6 +362,47 @@ class HaydarConfig:
     # Keys present in config.json that this build does not know about. Retained
     # verbatim so a downgrade/upgrade cycle cannot erase a newer build's fields.
     unknown_keys: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    def refresh_scope(self) -> bool:
+        with _CONFIG_WRITE_LOCK:
+            return self._refresh_scope()
+
+    def _refresh_scope(self) -> bool:
+        """Notice CLI edits in a running desktop session without loading a new model."""
+        previous = getattr(self, "_scope_revision", None)
+        if previous is None:
+            return False
+        try:
+            revision = CONFIG_PATH.stat().st_mtime_ns
+            if revision == previous:
+                return False
+            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            current = HaydarConfig.from_raw(raw)
+            folders = current.roots()
+            patterns = current.excluded_patterns
+            self._scope_revision = revision
+        except (OSError, ValueError, TypeError, AttributeError, ConfigFormatError):
+            # Never substitute Documents if the previously loaded file disappears.
+            folders, patterns = [], self.excluded_patterns
+        if folders == self.folders and patterns == self.excluded_patterns:
+            return False
+        self.folders, self.excluded_patterns = folders, patterns
+        return True
+
+    def roots(self) -> list[str]:
+        return collapse_roots(self.folders)
+
+    def allows(self, path: Path, *, available: bool = True) -> bool:
+        if not path.is_absolute() or is_excluded(path, self.excluded_patterns):
+            return False
+        if not any(contains(root, path) for root in self.roots()):
+            return False
+        if not available:
+            return True
+        try:
+            return path.is_file() and not redirected(path)
+        except (OSError, RuntimeError):
+            return False
 
     def __post_init__(self) -> None:
         if self.initial_index_state not in INITIAL_INDEX_STATES:
@@ -375,31 +432,109 @@ class HaydarConfig:
         # actively manages.
         return {**self.unknown_keys, **known}
 
+    def validate(self) -> None:
+        """Common bounds for persisted JSON, CLI edits and desktop drafts."""
+        for name, low, high in (
+            ("chunk_size", 1, 2000), ("chunk_overlap", 0, 200),
+            ("embedding_batch_size", 1, 4096), ("results_limit", 1, 50),
+            ("search_debounce_ms", 0, 10000), ("window_opacity", 50, 100),
+            ("settings_revision", 0, 2**63 - 1), ("schema_version", 0, 2**31 - 1),
+            ("config_format_version", 1, CONFIG_FORMAT_VERSION),
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or not low <= value <= high:
+                raise ConfigFormatError(f"{name} must be an integer between {low} and {high}.")
+        if self.default_search_mode not in ("semantic", "keyword"):
+            raise ConfigFormatError("default_search_mode must be semantic or keyword.")
+        if self.chunk_overlap >= self.chunk_size:
+            raise ConfigFormatError("chunk_overlap must be smaller than chunk_size.")
+        for name, minimum, maximum in (
+            ("watcher_debounce_seconds", 0.05, 60.0),
+            ("update_check_interval_hours", 0, 8760),
+            ("last_update_check", 0, 253402300799),
+            ("update_check_snoozed_until", 0, 253402300799),
+        ):
+            value = getattr(self, name)
+            if type(value) not in (float, int) or not minimum <= value <= maximum:
+                raise ConfigFormatError(f"{name} must be between {minimum} and {maximum}.")
+        if (not isinstance(self.size_limits, dict)
+                or not DEFAULT_SIZE_LIMITS.keys() <= self.size_limits.keys()
+                or any(type(n) is not int or not 1 <= n <= 2**30 for n in self.size_limits.values())):
+            raise ConfigFormatError("size_limits must include text, document and image (1 byte to 1 GiB).")
+        for name in ("folders", "excluded_patterns"):
+            items = getattr(self, name)
+            if not isinstance(items, list) or any(
+                not isinstance(item, str) or not item.strip() or "\0" in item for item in items
+            ):
+                raise ConfigFormatError(f"{name} must be a list of nonempty strings.")
+        for name in ("always_on_top", "folders_configured", "search_ready", "initialized"):
+            if type(getattr(self, name)) is not bool:
+                raise ConfigFormatError(f"{name} must be a boolean.")
+        if not valid_hotkey(self.hotkey):
+            raise ConfigFormatError("Invalid hotkey. Try <ctrl>+<space>.")
+        if not isinstance(self.embedding_model, str) or not self.embedding_model.strip():
+            raise ConfigFormatError("embedding_model cannot be empty.")
+
+    def check_revision(self) -> None:
+        with _CONFIG_WRITE_LOCK:
+            if hasattr(self, "_saved_settings"):
+                current = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if not isinstance(current, dict):
+                    raise ConfigFormatError("Expected a configuration object.")
+                if migrate_raw_config(current).get("settings_revision", 0) != self._saved_settings.base:
+                    raise ConfigFormatError("These settings are out of date. Reopen Settings.")
+
+    def publish(self, revision: SettingsRevision) -> None:
+        """Merge only editable fields into the latest lifecycle under the save lock."""
+        with _CONFIG_WRITE_LOCK:
+            draft = revision.apply_to(self)
+            draft.settings_revision += 1
+            draft.save()
+            self.__dict__.update(vars(draft))
+
     def save(self) -> None:
+        from haydar.ownership import profile_writer
+
+        with _CONFIG_WRITE_LOCK, profile_writer("Haydar settings", shared=True):
+            self.check_revision()
+            previous = getattr(self, "_saved_settings", None)
+            settings = SettingsRevision.capture(self)
+            if previous is not None and previous != settings and previous.base == settings.base:
+                self.settings_revision += 1
+            try:
+                self._write()
+            except Exception:
+                self.settings_revision = settings.base
+                raise
+            self._saved_settings = replace(settings, base=self.settings_revision)
+
+    def _write(self) -> None:
         """Persist config atomically, serializing writers within this process."""
+        self.folders = self.roots()
         # ``initialized`` is a derived mirror, never an independent input.
         self.initialized = self.search_ready
         payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
-        with _CONFIG_WRITE_LOCK:
-            HAYDAR_DIR.mkdir(parents=True, exist_ok=True)
-            temp_path: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    "w",
-                    encoding="utf-8",
-                    dir=CONFIG_PATH.parent,
-                    prefix=f".{CONFIG_PATH.name}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as temp_file:
-                    temp_path = Path(temp_file.name)
-                    temp_file.write(payload)
-                    temp_file.flush()
-                    os.fsync(temp_file.fileno())
-                os.replace(temp_path, CONFIG_PATH)
-            finally:
-                if temp_path is not None:
-                    temp_path.unlink(missing_ok=True)
+        HAYDAR_DIR.mkdir(parents=True, exist_ok=True)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=CONFIG_PATH.parent,
+                prefix=f".{CONFIG_PATH.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temp_file:
+                temp_path = Path(temp_file.name)
+                temp_file.write(payload)
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+            stamp = temp_path.stat().st_mtime_ns
+            os.replace(temp_path, CONFIG_PATH)
+            self._scope_revision = stamp
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
         logger.debug("Config saved to %s", CONFIG_PATH)
 
     @classmethod
@@ -411,18 +546,30 @@ class HaydarConfig:
         maintain. Corrupt JSON falls back to defaults, because an unreadable file
         carries no intent to preserve.
         """
-        if not CONFIG_PATH.exists():
-            return cls()
         try:
+            revision = CONFIG_PATH.stat().st_mtime_ns
             raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise TypeError("configuration root must be an object")
-        except (json.JSONDecodeError, TypeError, OSError, UnicodeDecodeError) as exc:
+        except FileNotFoundError:
+            return cls()
+        except OSError as exc:
+            raise ConfigFormatError(f"Cannot read {CONFIG_PATH}: {exc}") from exc
+        except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:
             logger.warning("Corrupt config file, using defaults: %s", exc)
-            _quarantine_corrupt_config()
+            from haydar.ownership import profile_writer
+
+            with profile_writer("Haydar config recovery", shared=True):
+                if CONFIG_PATH.stat().st_mtime_ns != revision:
+                    raise ConfigFormatError("Configuration changed during recovery.") from exc
+                _quarantine_corrupt_config()
             return cls()
 
-        return cls.from_raw(raw)
+        config = cls.from_raw(raw)
+        config.folders = config.roots()
+        config._saved_settings = SettingsRevision.capture(config)
+        config._scope_revision = revision
+        return config
 
     @classmethod
     def from_raw(cls, raw: Mapping[str, Any]) -> HaydarConfig:
@@ -431,7 +578,15 @@ class HaydarConfig:
         known_names = {f.name for f in fields(cls) if f.name != "unknown_keys"}
         known = {k: v for k, v in migrated.items() if k in known_names}
         unknown = {k: v for k, v in migrated.items() if k not in known_names}
-        return cls(**known, unknown_keys=unknown)
+        for name in ("initial_index_state", "initial_index_pause_reason", "initial_index_error",
+                     "last_seen_version", "default_search_mode"):
+            if name in known and not isinstance(known[name], str):
+                raise ConfigFormatError(f"{name} must be a string.")
+        if known.get("default_search_mode", "semantic") not in ("semantic", "keyword"):
+            raise ConfigFormatError("default_search_mode must be semantic or keyword.")
+        config = cls(**known, unknown_keys=unknown)
+        config.validate()
+        return config
 
     def ensure_dirs(self) -> None:
         """Create all required directories."""
@@ -444,6 +599,48 @@ class HaydarConfig:
         OCR_DIR.mkdir(parents=True, exist_ok=True)
         OCR_VERSIONS_DIR.mkdir(parents=True, exist_ok=True)
         OCR_STAGING_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass(frozen=True)
+class SettingsRevision:
+    """Detached values from the settings form. Never copy lifecycle state back."""
+
+    base: int
+    folders: tuple[str, ...]
+    excluded_patterns: tuple[str, ...]
+    default_search_mode: str
+    hotkey: str
+    watcher_debounce_seconds: float
+    results_limit: int
+    window_opacity: int
+    always_on_top: bool
+    embedding_model: str
+    chunk_size: int
+    chunk_overlap: int
+
+    @classmethod
+    def capture(cls, config: HaydarConfig) -> SettingsRevision:
+        config.validate()
+        return cls(
+            config.settings_revision, tuple(config.roots()), tuple(config.excluded_patterns),
+            config.default_search_mode, config.hotkey, config.watcher_debounce_seconds,
+            config.results_limit, config.window_opacity, config.always_on_top,
+            config.embedding_model, config.chunk_size, config.chunk_overlap,
+        )
+
+    def apply_to(self, current: HaydarConfig) -> HaydarConfig:
+        if self.base != current.settings_revision:
+            raise ConfigFormatError("These settings are out of date. Reopen Settings.")
+        draft = copy(current)
+        for name, value in vars(self).items():
+            if name != "base":
+                setattr(draft, name, list(value) if isinstance(value, tuple) else value)
+        if draft.folders != current.folders or draft.excluded_patterns != current.excluded_patterns:
+            draft.folders_configured = True
+            draft.initial_index_state = "not_started"
+            draft.initial_index_error = draft.initial_index_pause_reason = ""
+        draft.validate()
+        return draft
 
 
 _LIFECYCLE_KEYS = ("folders_configured", "search_ready", "initial_index_state")
@@ -462,8 +659,8 @@ def _quarantine_corrupt_config() -> None:
         backup = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.corrupt-{int(time.time())}")
         os.replace(CONFIG_PATH, backup)
         logger.warning("Unreadable config preserved at %s", backup)
-    except OSError:
-        logger.debug("Could not preserve the unreadable config", exc_info=True)
+    except OSError as exc:
+        raise ConfigFormatError(f"Cannot preserve corrupt config: {exc}") from exc
 
 
 def migrate_raw_config(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -489,7 +686,7 @@ def migrate_raw_config(raw: Mapping[str, Any]) -> dict[str, Any]:
 
     format_version = data.get("config_format_version", 1)
     if not isinstance(format_version, int) or isinstance(format_version, bool):
-        format_version = 1
+        raise ConfigFormatError("Invalid config_format_version.")
     if format_version > CONFIG_FORMAT_VERSION:
         raise ConfigFormatError(
             f"This configuration was written by a newer Haydar "
@@ -505,9 +702,7 @@ def migrate_raw_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     # Existing data wins: only a genuinely absent key gets defaults.
     if "folders" not in data:
         data["folders"] = _default_folders()
-    folders = data.get("folders")
-    if not isinstance(folders, list):
-        data["folders"] = _default_folders()
+
 
     has_any_lifecycle_key = any(key in data for key in _LIFECYCLE_KEYS)
     legacy_initialized = data.get("initialized") is True
@@ -545,8 +740,45 @@ def get_size_category(extension: str) -> str:
     return "text"
 
 
+def identity(path: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def contains(root: str | Path, path: str | Path) -> bool:
+    return Path(identity(path)).is_relative_to(identity(root))
+
+
+def redirected(path: Path) -> bool:
+    """Do not follow directory aliases or links outside the selected tree."""
+    try:
+        return identity(path.resolve()) != identity(path) or path.is_symlink()
+    except (OSError, RuntimeError):
+        return True
+
+
+def collapse_roots(folders: list[str]) -> list[str]:
+    roots: list[str] = []
+    for folder in folders:
+        if not isinstance(folder, str) or not Path(folder).is_absolute() or contains(HAYDAR_DIR, folder):
+            continue
+        if any(contains(root, folder) for root in roots):
+            continue
+        roots = [root for root in roots if not contains(folder, root)]
+        roots.append(os.path.abspath(folder))
+    return roots
+
+
+def validate_folder(value: str) -> str:
+    path = Path(value).expanduser().absolute()
+    if not value.strip() or not path.is_dir() or redirected(path) or contains(HAYDAR_DIR, path):
+        raise ValueError(f"'{value}' is not a valid directory. Choose a folder outside the Haydar profile without links.")
+    return os.path.abspath(path)
+
+
 def is_excluded(path: Path, excluded_patterns: list[str]) -> bool:
     """Check if a path should be excluded from indexing."""
+    if contains(HAYDAR_DIR, path):
+        return True
     parts = path.parts
 
     # Check root-anchored exclusions (parts[1] is the folder immediately inside the drive root)

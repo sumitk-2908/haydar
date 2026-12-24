@@ -180,7 +180,7 @@ def test_cancel_does_not_write(qtbot, tmp_haydar, tmp_path):
     loaded_config = HaydarConfig.load()
     assert loaded_config.folders == [str(tmp_path)]
 
-def test_empty_folders_blocked(qtbot, tmp_haydar, monkeypatch):
+def test_removing_last_folder_saved(qtbot, tmp_haydar, monkeypatch):
     w = SettingsWindow(HaydarConfig(folders=["/some/path"], initialized=True))
     qtbot.addWidget(w)
 
@@ -191,7 +191,8 @@ def test_empty_folders_blocked(qtbot, tmp_haydar, monkeypatch):
 
     w._apply()
 
-    assert mock_save.call_count == 0
+    mock_save.assert_called_once()
+    assert w.config.folders == []
 
 def test_config_changed_signal_emitted(qtbot, tmp_haydar, tmp_path):
     config = HaydarConfig(folders=[str(tmp_path)], initialized=True)

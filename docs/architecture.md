@@ -1,109 +1,53 @@
 # Architecture
 
-Haydar is a local desktop application with a layered Python design. The CLI is the composition root; the UI talks to the search interface and configuration without depending on indexer internals.
+Haydar has two entry points into the same local profile. The desktop application owns a Qt event loop and background workers. The command line runs operations such as searching and rebuilding the index without starting the desktop controller.
 
-## Layers
+## Entry points and responsibilities
 
-```text
-cli.py
-├── ui/ (SearchWindow, SettingsWindow)
-│   ├── search/ (HybridSearch, VectorStore interface)
-│   └── config.py
-├── search/ (HybridSearch, VectorStore)
-│   └── config.py
-└── indexer/ (IndexingEngine, FileWatcher, FileCache, extractors)
-    └── config.py
-```
+Paths below are relative to `src/haydar/`.
 
-The dependency direction is:
+| Module | Responsibility |
+| --- | --- |
+| `gui_main.py` | Configure Windows display handling and logging, load the profile and start the GUI. |
+| `ui/application.py` | Manage single-instance activation, setup and search windows, tray actions and worker lifetimes. |
+| `ownership.py` | Hold a per-profile OS lock across startup, recovery, jobs and store lifetimes. Internal workers share ownership. |
+| `application.py` | Coordinate setup, the shared vector store, index jobs and the watcher independently of Qt. |
+| `__main__.py` and `cli.py` | Expose Typer commands and render output with Rich. |
+| `config.py` and `lifecycle.py` | Resolve data paths, migrate and save JSON, and manage indexing state transitions. |
+| `indexer/` | Discover files, extract text, persist file metadata, coordinate jobs and handle filesystem events. |
+| `search/` | Provide search, vector storage, text previews, status snapshots and freshness estimates. |
 
-```text
-config <- search <- indexer
-config/search <- ui
-cli <- everything
-```
+UI code uses the search interfaces for access to index data. For example, `ui/preview.py` schedules a worker and renders images with Qt. `search/preview.py` handles text and calls the document extractor for PDF and DOCX. The [Qt lifecycle tests](https://github.com/sumitk-2908/haydar/blob/master/tests/test_qt_lifecycle.py) check for direct UI imports of indexer internals.
 
-The UI layer deliberately does not import `src/haydar/indexer/` implementation modules. This keeps the desktop frontend replaceable and prevents UI code from taking ownership of crawling or storage details.
+## First launch
 
-## Search Flow
+1. `SetupCoordinator` looks for ripgrep in the package, the profile and the source tree, in that order. If a download is necessary, `ripgrep.py` verifies the archive against a pinned SHA-256 before extraction. Setup runs a version probe on the resolved executable.
+2. Setup prepares the requested embedding model, checks that it can embed text and tests the ChromaDB collection. It then persists `search_ready`.
+3. The desktop controller keeps the setup window open during the initial crawl. It can reuse the verified store during indexing and warm-up. The search window opens after the initial index reaches `complete`.
+4. On later launches a ready, complete profile goes straight to search. An explicit user pause waits for **Resume Setup**. The lifecycle distinguishes that pause from an interrupted process.
 
-### Semantic Search
+The CLI checks prerequisites separately. A CLI search can run against a partial index and reports the incomplete state.
 
-1. `SearchWindow` or the `search` CLI command creates `HybridSearch`.
-2. `HybridSearch` lazily creates `VectorStore`, so constructing the search UI does not load the embedding model.
-3. The query is embedded locally by the configured sentence-transformers model.
-4. ChromaDB returns nearby chunks by vector distance.
-5. `HybridSearch` merges chunk hits, keeps the best hit per file, formats plain-text snippets, and applies the result limit.
+## From a file to a search result
 
-### Keyword Search
+Consider a change to `Design/Offline sync.md`.
 
-1. `HybridSearch` resolves the verified ripgrep binary through `get_rg_path()`.
-2. It starts ripgrep with JSON output, case-insensitive matching, configured folders, and a bounded result count.
-3. Each JSON line is parsed by the pure `_parse_rg_line()` function.
-4. Malformed, non-match, or incomplete events are ignored without aborting the search.
-5. The GUI streams results while ripgrep is running and terminates the process when a search is cancelled.
+1. **Discovery.** A crawl prunes excluded paths and compares file size and modification time with the SQLite file cache. The cache also records a crawl generation to track which paths were seen.
+2. **Extraction.** Workers check file limits, stream the entire file through SHA-256 with the extension, extraction version and applicable OCR settings, extract text and split it into overlapping word spans. The default is 500 words with 50 words of overlap. Images awaiting OCR receive a separate disposition so a later backfill can target them.
+3. **Commit.** The engine groups work into batches. Chunk targets ramp from 64 to 128 to 256, subject to the configured limit. A byte limit also triggers a flush. Within the owning process, crawls and watcher writes serialize from extraction through commit. Each batch also takes the legacy index lock, applies vector changes, then commits cache rows in SQLite. If the cache write fails the job reports failure. The two stores do not share a database transaction.
+4. **Reconciliation.** After a completed crawl, stale entries under the scanned roots are removed. A partial crawl skips this step because an unseen file may still exist.
+5. **Subsequent edits.** Watchdog sends events to a bounded queue. It coalesces pending writes by path and passes them to a serialized writer. A queue overflow can request a catch-up scan.
 
-## Indexing Pipeline
+## Query paths
 
-```text
-crawl configured folders
-        |
-        v
-exclude system/build/cache paths
-        |
-        v
-check extension, size, mtime, and cache
-        |
-        v
-extract text (PDF, DOCX, text, code, optional OCR)
-        |
-        v
-chunk extracted text with overlap
-        |
-        v
-embed chunks in batches
-        |
-        v
-upsert vectors and metadata into ChromaDB
-```
+### Semantic
 
-`IndexingEngine` uses a file cache containing path, modification time, size, and hash information. Unchanged files are skipped. Deleted files are removed from the vector store during a full crawl. A process-exclusive indexing lock prevents a full index and watcher updates from writing to the database at the same time.
+`HybridSearch` uses an injected store or creates `VectorStore` on demand. It starts with three times the result limit from the cosine-distance collection and requests more candidates within a bounded budget when filtering or deduplication leaves too few files. It converts distances to scores, keeps the best chunk per file and builds snippets from the stored passages. Scores indicate similarity and are not probabilities.
 
-## Ripgrep Provisioning
+### Keyword
 
-Keyword search executes a ripgrep binary, so it is pinned and verified rather than trusted. Haydar checks the archive or binary against a hardcoded SHA-256 before it is used; a missing or mismatched checksum is a hard failure, never a warning.
+Haydar invokes ripgrep with `--json` and `--ignore-case` over the configured folders. It parses match events, keeps the first line per path and streams snapshots in arrival order. A keyword query does not use the vector store or the extraction cache.
 
-The binary is bundled into the release executables, so a packaged first run needs no download for keyword search. A source or editable install provisions it into `~/.haydar/bin/` with `python scripts/pull-rg.py`, or on first launch if it is absent. Setup re-probes whichever binary it resolves — the one keyword search will actually execute — with a bounded `rg --version` call.
+The search window invalidates the selection on each edit or mode change. It sends the request ID with each queued search and discards obsolete batches, errors, warnings and cancellations. Enter opens the current result and Ctrl+Enter reveals it. Both actions wait for a fresh selection. Ctrl+Tab switches modes while Tab follows the focus order. Preview requests also have their own IDs, so a slow file read cannot replace a newer selection.
 
-```text
-first launch (verifying_keyword_search)
-    |
-    v
-resolve bundled or user ripgrep path
-    |
-    +--> missing: download release archive
-    |        |
-    |        v
-    |    verify pinned SHA-256
-    |        |
-    |        v
-    |    install ~/.haydar/bin/rg.exe
-    |
-    v
-keyword search executes only the verified binary
-```
-
-## Runtime Data Layout
-
-```text
-~/.haydar/
-├── .indexing.lock       process lock marker
-├── bin/rg.exe           verified ripgrep
-├── cache/               extraction and file metadata caches
-├── config.json          HaydarConfig JSON
-├── db/chroma.sqlite3    local vector database
-├── logs/haydar.log      diagnostic log
-└── models/              local embedding model files
-```
-
-All indexed content, embeddings, and operational logs remain on the local machine. Network access is used for first-time dependency/model provisioning and optional release-version checks, not for query processing or storage.
+See [Configuration](configuration.md) for paths and limits and [Performance](performance.md) for the measurement procedure.

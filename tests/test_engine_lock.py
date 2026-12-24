@@ -84,6 +84,8 @@ def test_watcher_write_paths_acquire_the_shared_lock(tmp_haydar, monkeypatch, tm
 
     monkeypatch.setattr(engine_mod.IndexingEngine, "_acquire_index_lock", spy)
 
+    eng.config.folders = [str(tmp_path)]
+    eng.config.excluded_patterns = []
     f = tmp_path / "note.txt"
     f.write_text("word " * 50, encoding="utf-8")
 

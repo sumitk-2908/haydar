@@ -9,6 +9,13 @@ dist/
 build/
 *.whl
 
+# Local tooling and generated documentation
+node_modules/
+site/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+
 # Virtual environments
 .venv/
 venv/

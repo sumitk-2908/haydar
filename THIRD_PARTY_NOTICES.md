@@ -6,7 +6,7 @@ most importantly — **how they reach your computer**:
 
 | Disposition | Meaning |
 |---|---|
-| **Bundled** | Redistributed inside the Haydar release. You receive it when you download `haydar.exe`. |
+| **Bundled** | Redistributed with the Haydar installer and portable ZIP. |
 | **Provisioned** | Not redistributed. Haydar downloads it to your own machine, under `%USERPROFILE%\.haydar\`, verifying it before use. |
 
 The split matters legally and practically: bundled components are things Haydar
@@ -22,7 +22,7 @@ downloads described below and for optional release-version checks.
 
 | Component | Disposition | Licence |
 |---|---|---|
-| ripgrep 14.1.0 | Bundled in `haydar.exe`; Provisioned for pip/source installs | MIT OR Unlicense |
+| ripgrep 14.1.0 | Bundled in the shared runtime. Provisioned for pip/source installs. | MIT OR Unlicense |
 | Native Tesseract OCR engine | **Not bundled. Provisioning currently unavailable** (see below) | Apache-2.0 (plus dependencies) |
 | tessdata `eng.traineddata` | Provisioned (with the engine, when available) | Apache-2.0 |
 | pytesseract | Bundled | Apache-2.0 |
@@ -38,8 +38,8 @@ downloads described below and for optional release-version checks.
 
 Keyword search shells out to ripgrep. The binary is not committed to the Haydar
 source tree. For a release build, CI fetches and verifies it before PyInstaller
-runs, so `haydar.exe` and `haydar-cli.exe` **redistribute** it. For a pip or
-source install, Haydar downloads it to `%USERPROFILE%\.haydar\bin\` on first run.
+runs. Both executables use the same bundled copy. For a pip or source install,
+setup downloads it to `%USERPROFILE%\.haydar\bin\` if it is missing.
 
 Both paths use the same pinned version and SHA-256 verification
 (`src/haydar/ripgrep.py`); an unknown or mismatched checksum is a hard failure,
@@ -126,9 +126,8 @@ separately.
 
 **Bundled.**
 
-The Python adapter that drives the native OCR engine. It ships inside
-`haydar.exe` so that image support is a matter of provisioning the engine, never
-of installing a Python package.
+The Python adapter drives the native OCR engine. It ships in the shared
+runtime alongside both Haydar executables.
 
 - Upstream project: https://github.com/madmaze/pytesseract
 - Licence: Apache-2.0 —

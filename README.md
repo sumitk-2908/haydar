@@ -1,255 +1,64 @@
-# ⚡ Haydar
+# Haydar
 
-**Fast, local semantic file search for Windows.**
+**Local file search for Windows 10 and 11 · Python 3.11+ · [MIT](LICENSE)**
 
-![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Python](https://img.shields.io/badge/python-3.11%2B-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
+Haydar helps you find a file when you remember what it said but forgot its name. Press **Ctrl+Space** to search indexed documents by meaning, or switch to **Keyword** to find a phrase or code pattern directly on disk.
 
-Find any file by *what it contains*, not what it's named. Powered by AI embeddings, entirely on-device no cloud, no API costs.
+![Haydar showing semantic search results for “working without internet” in a sample project](docs/assets/search.png)
 
----
+*The first result mentions losing internet access on trains. Haydar ranked these eight sample files with the local MiniLM model.*
 
-## Features
-
-- 🔍 **Semantic search** — search by meaning, not just keywords, with an optional exact-match keyword mode
-- 📄 **All file types** — PDFs, DOCX, TXT, code files, images (OCR)
-- 🏠 **100% local** — everything runs on your device, no data leaves your machine
-- ⚡ **Fast** — sub-second search across thousands of files
-- 🪟 **Floating UI** — summon with `Ctrl+Space`, dismiss with `Esc`
-- 👁 **Live watcher** — new and changed files are indexed automatically
-- 🧰 **Optional CLI** — `haydar-cli.exe` for automation and scripting
+[Installation](docs/installation.md) · [User guide](docs/quick-start.md) · [Architecture](docs/architecture.md) · [Development](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 ## Quick Start
 
-1. Download **`haydar.exe`** from the [latest release](https://github.com/sumitk-2908/haydar/releases).
-2. Verify it (see [Verify your download](#verify-your-download)).
-3. Run it.
+1. Choose `Haydar-Setup-x64.exe` or `haydar-win-x64.zip` from [GitHub Releases](https://github.com/sumitk-2908/haydar/releases). [Verify the package](docs/installation.md#verify-your-download) against its matching checksum.
+2. Run the installer and launch **Haydar**, or extract the entire ZIP and run `haydar.exe`. Keep the executable with its `_internal` directory.
+3. Review **Folders to search**. A new profile starts with **Documents** when available. Haydar checks ripgrep, downloads the model and indexes the selected folders. Initial setup completes before search opens.
+4. Type a query, use **↑** and **↓** to select a result, then press **F3** to preview it. Press **Enter** or double-click to open it. **Ctrl+Enter** reveals the file in Explorer. **Esc** closes the preview or hides the window.
 
-That's all. Haydar sets itself up on first launch — no command line, no
-configuration file, no separate install step.
+Press **Ctrl+Tab** to switch search modes. **Tab** and **Shift+Tab** move between controls.
 
-## What happens on first launch
+Windows releases are unsigned. Windows may show a SmartScreen warning. Compare the SHA-256 checksum with the official release before installing. The release also includes `SHA256SUMS.txt` for the packages, scripts and notices.
 
-- **Your Documents folder is selected by default.** Desktop and Downloads are
-  optional one-click checkboxes (plus **+ Add folder**), and Haydar checks
-  folder size and warns you before adding a huge location.
-- **One-time animated setup completes before search opens.** Haydar prepares
-  keyword search, downloads the embedding model (about 80 MB, once, with live
-  MB and percentage progress), indexes your chosen folders, and warms up the
-  search engine so the floating window opens warm and instant.
-- **You stay in control.** Choose **Pause & Exit** at any time during setup;
-  every committed batch is saved safely and you can click **Resume Setup** on
-  the next launch without redoing finished work. After setup completes, the file
-  watcher keeps your index current in the background.
+You can pause indexing and resume from saved batches. After setup, a background watcher tracks changes while the app runs. Use **Settings** to change folders, the hotkey or search preferences.
 
-## Installation
+## What you can search
 
-### Download and run (recommended)
+| Mode | Example | How it works |
+| --- | --- | --- |
+| Semantic | `working without internet` | A sentence-transformers model embeds the query. ChromaDB retrieves similar passages and Haydar shows the best match per file. |
+| Keyword | `retry_queue` | ripgrep scans configured folders using a case-insensitive regular expression. Results show the first matching line per file. |
 
-Prebuilt executables are attached to each [GitHub Release](https://github.com/sumitk-2908/haydar/releases):
+The index supports text, Markdown, CSV, source code, PDFs with extractable text and DOCX. [Optional OCR](docs/quick-start.md#image-text-search) adds text from PNG, JPEG and TIFF images. It requires a separate Tesseract installation. Keyword searches read files directly and follow ripgrep's ignore rules.
 
-- **`haydar.exe`** — the application. This is the one to download.
-- `haydar-cli.exe` — optional command-line interface for automation and scripting.
+Search and indexing run locally. The [profile](docs/configuration.md) under `%USERPROFILE%\.haydar` contains extracted text, vectors, settings and logs. Setup downloads model files from Hugging Face. The packaged desktop app checks GitHub Releases for updates by default.
 
-Nothing needs to be installed and neither file needs the other.
+## Engineering overview
 
-> **Note:** The EXEs are not code-signed yet, so Windows SmartScreen may show a
-> "Windows protected your PC" warning on first launch. Click **More info →
-> Run anyway**. Verifying the SHA-256 checksum confirms the download is intact.
+| Design decision | Where to look |
+| --- | --- |
+| Keep setup and search responsive while files are processed | [Qt controller](src/haydar/ui/application.py) and [application service](src/haydar/application.py) |
+| Resume interrupted scans without repeating completed work | [Indexing pipeline](src/haydar/indexer/engine.py), [SQLite cache](src/haydar/indexer/cache.py) and [lifecycle](src/haydar/lifecycle.py) |
+| Coalesce rapid file edits before writing to the index | [Watcher queue](src/haydar/indexer/watcher.py) and [watcher tests](tests/test_watcher.py) |
+| Support two search paths without loading a model for keyword-only queries | [Search implementation](src/haydar/search/hybrid.py) and [ranking tests](tests/test_hybrid_search.py) |
 
-### Verify your download
+The [architecture guide](docs/architecture.md) traces a document through these components. The [benchmark guide](docs/performance.md) explains what the measurement scripts include.
 
-Each EXE ships with a matching `.sha256` file. A ready-to-run check is in
-[`verify.ps1`](./verify.ps1):
+## Run from source
+
+In PowerShell at the repository root with Python 3.11 or newer installed, run the following commands.
 
 ```powershell
-.\verify.ps1                        # verifies .\haydar.exe
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev,ocr]"
+python scripts/pull-rg.py
+python -m haydar.gui_main
 ```
 
-`OK` means the download is intact. To check by hand:
+The optional CLI is available through `python -m haydar --help`. For testing, packaging and a guide to the repository, see [Contributing](CONTRIBUTING.md).
 
-```powershell
-(Get-FileHash haydar.exe -Algorithm SHA256).Hash.ToLower() -eq
-    (Get-Content haydar.exe.sha256).Split(' ')[0].ToLower()
-```
+## Project information
 
-### PowerShell installer (optional)
-
-[`install.ps1`](./install.ps1) downloads and verifies all release assets before
-replacing an installation, rolls back a failed commit, installs to
-`%LOCALAPPDATA%\Haydar\`, and adds it to your PATH. Existing installations
-require explicit confirmation; use `-Yes` only for intentional automation. Your
-indexed data and settings in `%USERPROFILE%\.haydar` are always preserved across
-upgrades.
-
-### Uninstall
-
-Download [`uninstall.ps1`](https://github.com/sumitk-2908/haydar/releases/latest/download/uninstall.ps1) from the latest release and run it:
-
-```powershell
-.\uninstall.ps1
-```
-
-By default this removes the executables, checksum files, autostart script, and
-exact Haydar PATH entries, but **preserves your index and configuration** in
-`~/.haydar/`. The script prompts before changing anything. Noninteractive use
-requires `-Yes`; `-KeepData` explicitly preserves data and takes precedence over
-`-RemoveData`. To also delete the index and settings:
-
-```powershell
-.\uninstall.ps1 -RemoveData
-```
-
-If an executable is locked, close Haydar and its watcher, then rerun the script.
-Unrelated files in the installation directory and unrelated or empty PATH
-entries are preserved.
-
-### Install from source
-
-For development, or to run Haydar with Python:
-
-```powershell
-git clone https://github.com/sumitk-2908/haydar.git
-cd haydar
-pip install -e .[dev,ocr]
-python scripts/pull-rg.py   # fetch + verify ripgrep
-```
-
-## Searching
-
-Press `Ctrl+Space` anywhere to summon the search window, `Esc` to dismiss it.
-
-Type a concept rather than a filename — "quarterly budget projections" finds the
-right spreadsheet even if none of those words are in its name. Switch to keyword
-mode for exact-text matches. Arrow keys select a result; `Enter` opens it.
-
-Folders, hotkey, and other options live in the Settings window.
-
-### Image text search (OCR)
-
-Searching inside images is optional. Haydar cannot install the text-recognition
-engine for you in this build — no engine distribution currently meets its
-licensing and verification bar — but **it will use one you install yourself**.
-See [KNOWN_GAPS.md](./KNOWN_GAPS.md) for the reasoning and
-[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the licence detail.
-
-Until then, images are still remembered as they are found, so nothing is lost and
-you never need to reindex.
-
-#### Enabling it
-
-Install **Tesseract OCR for Windows, version 4 or newer, with English language
-data**. The installer offered by the Tesseract project's own documentation is the
-one to use; accept the default location and leave the English language data
-selected. Tesseract is the only thing you need — Haydar bundles everything else.
-
-Then restart Haydar. It finds the engine automatically, checking the standard
-install locations under `Program Files` and `%LOCALAPPDATA%\Programs`, so there
-is nothing to configure and no path to set.
-
-Images found before then are never lost and never need a reindex: they stay
-queued, so the next indexing pass reads them. To pick them up straight away, use
-the **Install OCR** action shown on the indexing status band while images are
-waiting — with the engine already installed it skips any download and starts that
-catch-up immediately. New and changed images are read automatically from then on.
-
-Recognition always runs on your computer; your images are never uploaded.
-
-If image results still do not appear, `haydar-cli.exe ocr status` reports exactly
-what is missing.
-
-## Command line (optional)
-
-`haydar-cli.exe` is an expert interface over the same engine. It is not required
-for setup, recovery, OCR, or anything else the application does.
-
-```powershell
-haydar-cli.exe status                      # index and readiness status
-haydar-cli.exe search "invoice from march" # search from a terminal
-haydar-cli.exe search "TODO" --mode keyword
-haydar-cli.exe config --add-folder C:\Projects
-haydar-cli.exe reindex                     # force a full re-index
-haydar-cli.exe ocr status                  # OCR readiness
-```
-
-## How It Works
-
-1. **Extraction** — Text is extracted from PDFs, DOCX, code files, images (OCR)
-2. **Chunking** — Documents are split into ~500-word chunks with overlap
-3. **Embedding** — Each chunk is converted to a 384-dimensional vector using `all-MiniLM-L6-v2`
-4. **Storage** — Vectors are stored locally in ChromaDB at `~/.haydar/db/`
-5. **Search** — Your query is embedded and matched against all chunks by cosine similarity (semantic mode). A separate keyword mode uses ripgrep for fast exact-text matches.
-
-## Supported File Types
-
-| Category | Extensions |
-|----------|-----------|
-| Documents | `.pdf`, `.docx` |
-| Text | `.txt`, `.md`, `.csv`, `.log`, `.rst`, `.ini`, `.cfg`, `.toml`, `.yaml` |
-| Code | `.py`, `.js`, `.ts`, `.java`, `.c`, `.cpp`, `.rs`, `.go`, `.rb`, `.html`, `.css`, `.json`, `.xml`, and 30+ more |
-| Images (OCR) | `.png`, `.jpg`, `.jpeg`, `.tiff` *(needs the optional text-recognition engine)* |
-
-## Configuration
-
-Settings are edited in the Settings window. They are stored at
-`~/.haydar/config.json` if you prefer to edit them directly.
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `embedding_model` | `all-MiniLM-L6-v2` | Sentence-transformers model |
-| `hotkey` | `<ctrl>+<space>` | Global hotkey for search UI |
-| `chunk_size` | `500` | Words per chunk |
-| `chunk_overlap` | `50` | Overlap between chunks |
-| Size limits | 10MB text, 100MB docs | Per-type file size limits |
-
-## Troubleshooting
-
-- **Setup could not download the model:** Connect to the internet and launch
-  Haydar again; it retries automatically and keeps whatever it already verified.
-- **Indexing stopped:** The status band in the search window shows why and
-  offers Retry or Resume. Search keeps working over the files already indexed.
-- **Empty search results:** Confirm your folders in Settings. If the index looks
-  wrong, use **Rebuild index** in Settings.
-- **`Ctrl+Space` does nothing:** Another application may have reserved the
-  hotkey; change it in Settings.
-- Diagnostic logs are at `~/.haydar/logs/haydar.log`.
-
-## Tech Stack
-
-| Component | Technology |
-|-----------|-----------|
-| Language | Python 3.11+ |
-| Embeddings | sentence-transformers (`all-MiniLM-L6-v2`) |
-| Vector DB | ChromaDB (fully local) |
-| Text extraction | pypdf, python-docx, chardet |
-| Keyword search | ripgrep |
-| OCR | pytesseract (optional) |
-| File watching | watchdog |
-| Desktop UI | PySide6 |
-| Global hotkey | pynput |
-| CLI | Typer + Rich |
-
-Third-party components, and whether each is bundled or downloaded, are listed in
-[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
-
-## Development
-
-```powershell
-pip install -e .[dev,ocr]        # dev install
-python scripts/pull-rg.py        # fetch + verify ripgrep
-
-ruff check src/ tests/           # lint
-mypy src/haydar                  # type-check
-pytest tests/ -q --cov=haydar --cov-report=term-missing   # tests + coverage
-```
-
-**Architecture rule (enforced):** UI modules under `src/haydar/ui/` may import
-only from `src/haydar/search/` or `src/haydar/config.py` — never from
-`indexer/` internals. This keeps the backend replaceable without touching the
-UI. See [CONTRIBUTING.md](./CONTRIBUTING.md) for the full contributor guide and
-[SECURITY.md](./SECURITY.md) for the security model and reporting.
-
-## License
-
-MIT — see [LICENSE](./LICENSE).
+[Known limitations](KNOWN_GAPS.md) · [Security reporting](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [License](LICENSE)

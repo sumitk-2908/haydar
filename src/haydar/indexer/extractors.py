@@ -2,7 +2,11 @@
 Text extraction module for Haydar indexer.
 """
 
+import hashlib
 import logging
+import os
+import re
+import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -250,6 +254,38 @@ def _extract_image(filepath: Path) -> ExtractionOutcome:
     )
 
 
+def file_identity(path: Path) -> tuple[int, ...]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def extraction_hash(path: Path) -> str:
+    version = "extract-v2:" + path.suffix.lower()
+    if path.suffix.lower() in IMAGE_EXTENSIONS:
+        info = detect_tesseract()
+        version += f":eng:{info.status.value}:{info.version}:{info.path}"
+    digest = hashlib.sha256(version.encode() + b"\0")
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _write_cache(path: Path, text: str, engine: str) -> None:
+    data = text.encode()
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".extract-", delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(hashlib.sha256(data).hexdigest().encode() + b"\n")
+            stream.write(engine.encode() + b"\n")
+            stream.write(data)
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
 def extract(
     filepath: Path, file_hash: str | None = None, *, refresh_ocr: bool = False
 ) -> ExtractionOutcome:
@@ -267,16 +303,19 @@ def extract(
     is_image = ext in IMAGE_EXTENSIONS
 
     cache_path = None
-    if file_hash:
+    before = file_identity(filepath) if file_hash else None
+    if file_hash and re.fullmatch("[0-9a-f]{64}", file_hash):
         cache_path = CACHE_DIR / f"{file_hash}.txt"
         if cache_path.exists() and not (refresh_ocr and is_image):
             try:
-                text = cache_path.read_text(encoding="utf-8")
-                return ExtractionOutcome(
-                    disposition=Disposition.CONTENT if text.strip() else Disposition.EMPTY,
-                    content=ExtractedContent(text=text, metadata={"cached": True}),
-                )
-            except OSError:
+                checksum, engine, data = cache_path.read_bytes().split(b"\n", 2)
+                if hashlib.sha256(data).hexdigest().encode() == checksum:
+                    return ExtractionOutcome(
+                        disposition=Disposition.CONTENT,
+                        content=ExtractedContent(text=data.decode(), metadata={"cached": True}),
+                        ocr_engine_version=engine.decode(),
+                    )
+            except (OSError, ValueError):
                 logger.debug("Ignoring unreadable extraction cache for %s", filepath)
 
     if is_image:
@@ -293,7 +332,8 @@ def extract(
 
     if outcome.disposition is Disposition.CONTENT and cache_path is not None:
         try:
-            cache_path.write_text(outcome.text, encoding="utf-8")
+            if before == file_identity(filepath) and extraction_hash(filepath) == file_hash:
+                _write_cache(cache_path, outcome.text, outcome.ocr_engine_version or "")
         except OSError as e:
             # A cache miss next run is cheap; failing the file would not be.
             logger.warning("Failed to write extraction cache for %s: %s", filepath, e)

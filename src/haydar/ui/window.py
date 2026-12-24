@@ -1,12 +1,12 @@
 import logging
 import os
-import signal
 import sys
 import threading
 import time
+from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QPainter, QPen
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QCursor, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -16,13 +16,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
 import haydar
 from haydar.config import HaydarConfig, get_log_path
-from haydar.search.hybrid import HybridSearch, SearchResult
+from haydar.search.hybrid import HybridSearch, SearchEvent, SearchResult
 from haydar.search.indexing_status import get_index_summary
 from haydar.search.staleness import estimate_unindexed_count
 from haydar.ui.components import KeycapBadge, StatusDot
@@ -30,6 +31,7 @@ from haydar.ui.hotkey import HotkeyListener
 from haydar.ui.icons import icon_pixmap, mono_icon
 from haydar.ui.index_status import IndexStatusBand
 from haydar.ui.motion import MODAL_ENTER_MS, RISE_PX, animate_window_fade_in
+from haydar.ui.preview import PreviewPane
 from haydar.ui.results import ResultsList
 from haydar.ui.spinner import ShimmerProgressBar
 from haydar.ui.theme import ThemeColors, ThemeMetrics
@@ -95,60 +97,33 @@ class _StalenessWorker(QObject):
 
 
 class SearchWorker(QObject):
-    finished = Signal(list)
-    results_ready = Signal(int, list)
-    skipped_files = Signal(list)
-    error_occurred = Signal(str)
+    event_ready = Signal(object)
 
     def __init__(self, search_engine: HybridSearch):
         super().__init__()
         self.search_engine = search_engine
         self.cancel_event = threading.Event()
-        self.rg_process = None
         self._request_id = 0
 
     def set_request_id(self, request_id: int) -> None:
+        self.cancel_event.set()
         self._request_id = request_id
+        self.cancel_event = threading.Event()
 
     def cancel(self):
         self.cancel_event.set()
-        if self.rg_process:
-            try:
-                self.rg_process.kill()
-                if self.rg_process.stdout:
-                    self.rg_process.stdout.close()
-                self.rg_process.wait(timeout=1.0)
-            except Exception as e:
-                logging.getLogger(__name__).warning(f"Error killing ripgrep: {e}")
-            self.rg_process = None
 
-    def do_search(self, query: str, mode: str, limit: int):
-        req_id = self._request_id
-        self.cancel_event.clear()
-        if not query.strip():
-            self.results_ready.emit(req_id, [])
-            self.finished.emit([])
+    def do_search(self, query: str, mode: str, limit: int, req_id: int):
+        cancel = self.cancel_event
+        if req_id != self._request_id:
+            self.event_ready.emit(SearchEvent(req_id, "cancelled"))
             return
-        try:
-            for results in self.search_engine.search_stream(
-                query, limit=limit, mode=mode, cancel_event=self.cancel_event, worker=self
-            ):
-                if self.cancel_event.is_set() or req_id != self._request_id:
-                    break
-                self.results_ready.emit(req_id, results)
-                self.finished.emit(results)
-        except Exception as e:
-            if not self.cancel_event.is_set() and req_id == self._request_id:
-                logging.getLogger(__name__).error(f"Search failed: {e}")
-                hint = getattr(e, "hint", None)
-                msg = f"{e}\n{hint}" if hint else str(e)
-                self.error_occurred.emit(msg)
-                self.results_ready.emit(req_id, [])
-                self.finished.emit([])
+        for event in self.search_engine.events(query, limit, mode, cancel, req_id):
+            self.event_ready.emit(event)
 
 
 class SearchWindow(QWidget):
-    """Floating Warm Cobalt Search Launcher matching docs/haydar-design-lab.html."""
+    """Floating search window with keyboard navigation and file previews."""
 
     BASE_WIDTH = 700
     MIN_WIDTH = 320
@@ -158,7 +133,7 @@ class SearchWindow(QWidget):
     SCREEN_MARGIN = 16
     VERTICAL_OFFSET = 117
 
-    search_requested = Signal(str, str, int)
+    search_requested = Signal(str, str, int, int)
     toggle_requested = Signal()
     catch_up_requested = Signal()
     folders_changed_requested = Signal(list)
@@ -166,8 +141,10 @@ class SearchWindow(QWidget):
     def __init__(self, config: HaydarConfig, *, store=None):
         super().__init__()
         self.config = config
+        self._configured_patterns = list(config.excluded_patterns)
         self._configured_folders = list(config.folders)
         self._active_request_id = 0
+        self._results_current = False
         self._is_indexing = False
         self._had_results = False
         self._force_cascade_next = True
@@ -210,9 +187,7 @@ class SearchWindow(QWidget):
             self.search_worker = SearchWorker(self.search_engine)
             self.search_worker.moveToThread(self.search_thread)
             self.search_requested.connect(self.search_worker.do_search)
-            self.search_worker.results_ready.connect(self._on_search_results_with_id)
-            self.search_worker.skipped_files.connect(self.on_skipped_files)
-            self.search_worker.error_occurred.connect(self.on_search_error)
+            self.search_worker.event_ready.connect(self._on_search_event)
             self.search_thread.start()
 
         self.setup_ui()
@@ -227,6 +202,9 @@ class SearchWindow(QWidget):
         debounce_ms = getattr(self.config, "search_debounce_ms", 180)
         self.search_timer.setInterval(max(0, int(debounce_ms)))
         self.search_timer.timeout.connect(self._trigger_search)
+        self._scope_timer = QTimer(self)
+        self._scope_timer.timeout.connect(self._refresh_scope)
+        self._scope_timer.start(500)
 
         self.drag_pos = None
 
@@ -336,6 +314,10 @@ class SearchWindow(QWidget):
                 background-color: {ThemeColors.BG_INPUT};
             }}
         """)
+        self.search_input.installEventFilter(self)
+        self.mode_shortcut = QShortcut("Ctrl+Tab", self)
+        self.mode_shortcut.setAutoRepeat(False)
+        self.mode_shortcut.activated.connect(self.toggle_search_mode)
         self.search_input.textChanged.connect(self.on_text_changed)
         search_layout.addWidget(self.search_input, 1)
 
@@ -367,8 +349,8 @@ class SearchWindow(QWidget):
         mode_layout.addWidget(self.keyword_mode_btn)
         mode_layout.addWidget(self.semantic_mode_btn)
 
-        # Kept alias for compatibility with existing accessibility checks/tests
-        self.mode_btn = self.semantic_mode_btn
+        for button in (self.keyword_mode_btn, self.semantic_mode_btn):
+            button.setCheckable(True)
         self._style_mode_button()
         search_layout.addWidget(self.mode_switch)
 
@@ -636,10 +618,27 @@ class SearchWindow(QWidget):
         self.results_list = ResultsList()
         self.results_list.setStyleSheet("background: transparent;")
         self.results_list.result_activated.connect(self.open_file)
+        self.results_list.preview_requested.connect(self.preview_file)
         self.scroll_area.viewport().setStyleSheet("background: transparent;")
         self.scroll_area.setWidget(self.results_list)
-        self.scroll_area.hide()
-        container_layout.addWidget(self.scroll_area, 1)
+        self.scroll_area.setMinimumWidth(320)
+        self.preview_pane = PreviewPane(self.config)
+        self.preview_pane.open_requested.connect(self.open_file)
+        self.preview_pane.close_requested.connect(self.close_preview)
+        self.preview_pane.hide()
+        self.results_splitter = QSplitter(Qt.Horizontal)
+        self.results_splitter.setChildrenCollapsible(False)
+        self.results_splitter.setHandleWidth(6)
+        self.results_splitter.setStyleSheet(
+            f"QSplitter::handle {{ background: {ThemeColors.BG_DEEP}; }}"
+            f"QSplitter::handle:hover {{ background: {ThemeColors.ACCENT}; }}"
+        )
+        self.results_splitter.addWidget(self.scroll_area)
+        self.results_splitter.addWidget(self.preview_pane)
+        self.results_splitter.hide()
+        container_layout.addWidget(self.results_splitter, 1)
+        self.results_list.selection_changed.connect(self._follow_selection)
+        self._split_sizes = [540, 600]
 
         # ---- Dedicated 40px Recessed Footer (#efe9df) with Keycap Badges ----
         self._footer = QFrame()
@@ -676,7 +675,7 @@ class SearchWindow(QWidget):
         rh_layout = QHBoxLayout(self._result_hints)
         rh_layout.setContentsMargins(0, 0, 0, 0)
         rh_layout.setSpacing(10)
-        for key, lbl in (("↵", "Open"), ("Ctrl+↵", "Reveal")):
+        for key, lbl in (("F3", "Preview"), ("↵", "Open"), ("Ctrl+↵", "Reveal")):
             pair = QHBoxLayout()
             pair.setSpacing(5)
             pair.addWidget(KeycapBadge(key))
@@ -687,7 +686,7 @@ class SearchWindow(QWidget):
         self._result_hints.hide()
         status_layout.addWidget(self._result_hints)
 
-        for key, lbl in (("Tab", "Mode"), ("Esc", "Close")):
+        for key, lbl in (("Ctrl+Tab", "Mode"), ("Esc", "Close")):
             pair = QHBoxLayout()
             pair.setSpacing(5)
             pair.addWidget(KeycapBadge(key))
@@ -741,7 +740,12 @@ class SearchWindow(QWidget):
             extra_height += self.index_band.sizeHint().height() + 12
         else:
             self._band_wrap.hide()
-        target_width = self._logical_width(screen)
+        if not self.preview_pane.isHidden():
+            screen = screen or self.screen()
+            target_width = min(1180, screen.availableGeometry().width() - 2 * self.SCREEN_MARGIN)
+            base_height = max(base_height, 640)
+        else:
+            target_width = self._logical_width(screen)
         if not self._error_state.isHidden() and base_height == self.BASE_ERROR_HEIGHT:
             content_width = max(120, target_width - 110)
             err_h = (
@@ -879,35 +883,26 @@ class SearchWindow(QWidget):
             f"font-size: 12px; font-weight: 500; }} "
             f"QPushButton:hover {{ color: {ThemeColors.TEXT_PRIMARY}; }}"
         )
-        kw_dot = f'<span style="color:{ThemeColors.KEYWORD_ACCENT};">●</span>' if kw_active else '<span style="color:rgba(112,102,90,0.4);">●</span>'
-        sem_dot = f'<span style="color:{ThemeColors.ACCENT};">●</span>' if not kw_active else '<span style="color:rgba(112,102,90,0.4);">●</span>'
-        self.keyword_mode_btn.setText("● Keyword")
-        self.semantic_mode_btn.setText("● Semantic")
+        focus_style = " QPushButton:focus { border: 2px solid " + ThemeColors.ACCENT + "; }"
+        active_tpl += focus_style
+        inactive_tpl += focus_style
         self.keyword_mode_btn.setStyleSheet(
             active_tpl.replace(ThemeColors.TEXT_PRIMARY, ThemeColors.MODE_KEYWORD) if kw_active else inactive_tpl
         )
         self.semantic_mode_btn.setStyleSheet(
             active_tpl.replace(ThemeColors.TEXT_PRIMARY, ThemeColors.MODE_SEMANTIC) if not kw_active else inactive_tpl
         )
-        del kw_dot, sem_dot
-        if kw_active:
-            self.mode_btn = self.keyword_mode_btn
-            self.mode_btn.setAccessibleName("Search mode: Keyword")
-            self.mode_btn.setAccessibleDescription("Current mode is Keyword. Press Tab to toggle.")
-        else:
-            self.mode_btn = self.semantic_mode_btn
-            self.mode_btn.setAccessibleName("Search mode: Semantic")
-            self.mode_btn.setAccessibleDescription("Current mode is Semantic. Press Tab to toggle.")
+        self.keyword_mode_btn.setChecked(kw_active)
+        self.semantic_mode_btn.setChecked(not kw_active)
 
     def _set_search_mode(self, mode: str) -> None:
         if mode == self.search_mode:
-            self.search_input.setFocus()
+            self._style_mode_button()
             return
         self.search_mode = mode
         self._force_cascade_next = True
         self._style_mode_button()
         self._trigger_search()
-        self.search_input.setFocus()
 
     def toggle_search_mode(self):
         self._set_search_mode("keyword" if self.search_mode == "semantic" else "semantic")
@@ -920,7 +915,7 @@ class SearchWindow(QWidget):
             self._had_results = False
             self._force_cascade_next = True
             self.results_list.set_results([], "")
-            self.scroll_area.hide()
+            self._hide_results()
             self._no_results_state.hide()
             self._error_state.hide()
             self._empty_state.show()
@@ -952,32 +947,49 @@ class SearchWindow(QWidget):
             self.activateWindow()
             self.search_input.setFocus()
 
+    def _refresh_scope(self):
+        self.config.refresh_scope()
+        if (self.config.folders != self._configured_folders
+                or self.config.excluded_patterns != self._configured_patterns):
+            self.on_config_changed(self.config)
+            return True
+        return False
+
+    def _invalidate_search(self):
+        self._results_current = False
+        self._active_request_id += 1
+        if self.search_worker is not None:
+            self.search_worker.set_request_id(self._active_request_id)
+        self.results_list.set_results([], "")
+        self._hide_results()
+        self._error_state.hide()
+        self._no_results_state.hide()
+        self._result_hints.hide()
+        self._try_keyword_btn.hide()
+        self._retry_search_btn.hide()
+        self.skipped_label.clear()
+        self.skipped_label.setAccessibleDescription("")
+        self.skipped_label.setToolTip("")
+        self.skipped_label.hide()
+        self._searching_bar.hide()
+        self.status_label.setText("Ready")
+        self.status_label.setAccessibleDescription("Ready")
+
     def on_text_changed(self, text: str):
-        if not text.strip():
+        self._invalidate_search()
+        if text.strip():
+            self.search_timer.start()
+        else:
             self.search_timer.stop()
-            self._active_request_id += 1
-            if self.search_worker is not None:
-                self.search_worker.set_request_id(self._active_request_id)
-                self.search_worker.cancel()
-            self._searching_bar.hide()
-            self._try_keyword_btn.hide()
-            self._retry_search_btn.hide()
             self._had_results = False
             self._force_cascade_next = True
-            self.results_list.set_results([], "")
-            self.scroll_area.hide()
-            self._no_results_state.hide()
-            self._error_state.hide()
             self._empty_state.show()
-            self._result_hints.hide()
-            self.status_label.setText("Ready")
             self._footer_dot.set_color(ThemeColors.POSITIVE)
-            self.skipped_label.hide()
             self._set_content_height(self.BASE_EMPTY_HEIGHT)
-        else:
-            self.search_timer.start()
 
     def _trigger_search(self):
+        self.search_timer.stop()
+        self._results_current = False
         query = self.search_input.text().strip()
 
         if self.search_worker is None:
@@ -985,9 +997,7 @@ class SearchWindow(QWidget):
                 self.on_search_error(self.engine_error)
             return
 
-        self._active_request_id += 1
-        self.search_worker.set_request_id(self._active_request_id)
-        self.search_worker.cancel()
+        self._invalidate_search()
 
         if query:
             self._try_keyword_btn.hide()
@@ -998,18 +1008,29 @@ class SearchWindow(QWidget):
             self.status_label.show()
             self._searching_bar.set_indeterminate()
             self._searching_bar.show()
-            self.search_requested.emit(query, self.search_mode, self.config.results_limit)
+            self.search_requested.emit(query, self.search_mode, self.config.results_limit, self._active_request_id)
 
-    def _on_search_results_with_id(self, request_id: int, results: list[SearchResult]) -> None:
-        if request_id != self._active_request_id:
+    def _on_search_event(self, event: SearchEvent):
+        if event.request_id != self._active_request_id or self._refresh_scope():
             return
-        self.on_search_results(results)
+        if event.status == "error":
+            self.on_search_error(event.error)
+        elif event.status == "cancelled":
+            self._searching_bar.hide()
+            self.status_label.setText("Cancelled")
+        else:
+            self.on_search_results([r for r in event.results if self.config.allows(Path(r.file_path))])
+            self.on_skipped_files(event.warnings)
+            if event.status == "partial":
+                self._searching_bar.show()
 
     def _try_keyword_mode(self) -> None:
         target = "keyword" if self.search_mode == "semantic" else "semantic"
         self._set_search_mode(target)
+        self.search_input.setFocus()
 
     def on_search_results(self, results: list[SearchResult]):
+        self._results_current = bool(results)
         query = self.search_input.text().strip()
         self._searching_bar.hide()
         self._retry_search_btn.hide()
@@ -1025,7 +1046,8 @@ class SearchWindow(QWidget):
             self._had_results = True
             self._try_keyword_btn.hide()
             self._no_results_state.hide()
-            self.scroll_area.show()
+            self.results_splitter.show()
+            self._follow_selection()
             self._result_hints.show()
             self._footer_dot.set_color(ThemeColors.POSITIVE)
             self.status_label.setText(f"{len(results)} results found")
@@ -1034,7 +1056,7 @@ class SearchWindow(QWidget):
             self._set_content_height(self.BASE_RESULTS_HEIGHT)
         else:
             self._had_results = False
-            self.scroll_area.hide()
+            self._hide_results()
             self._result_hints.hide()
             self._footer_dot.set_color(ThemeColors.TEXT_MUTED)
             summary = get_index_summary(is_indexing=self._is_indexing)
@@ -1063,11 +1085,12 @@ class SearchWindow(QWidget):
 
     def on_search_error(self, message: str):
         """Handle errors from the search worker with the dedicated error callout."""
+        self._results_current = False
         self._searching_bar.hide()
         self._try_keyword_btn.hide()
         self._empty_state.hide()
         self._no_results_state.hide()
-        self.scroll_area.hide()
+        self._hide_results()
         self._result_hints.hide()
         self._error_state.show()
         self._retry_search_btn.show()
@@ -1077,6 +1100,7 @@ class SearchWindow(QWidget):
         if log_msg not in message:
             message = f"{message}\n{log_msg}"
 
+        self._error_detail_label.setTextFormat(Qt.PlainText)
         self._error_detail_label.setText(message)
         self.status_label.setText("Search unavailable — see details above")
         self.status_label.setAccessibleDescription("Error: " + message)
@@ -1094,35 +1118,105 @@ class SearchWindow(QWidget):
         else:
             self.skipped_label.hide()
 
+    def _hide_results(self):
+        self.close_preview()
+        self.results_splitter.hide()
+
+    def _follow_selection(self):
+        if not self.preview_pane.isHidden():
+            self.results_list.preview_selected()
+
+    def preview_file(self, result: SearchResult, query: str) -> None:
+        if self._refresh_scope():
+            return
+        path = Path(result.file_path)
+        if not self._results_current or not self.config.allows(path, available=False):
+            self.close_preview()
+            return
+        if path.exists() and not self.config.allows(path):
+            self.close_preview()
+            return
+        if self.preview_pane.isHidden():
+            self._compact_position = self.pos()
+            self.preview_pane.show()
+            self._resize_preview(self.geometry().center())
+            self.results_splitter.setSizes(self._split_sizes)
+        self.preview_pane.preview(result, query)
+
+    def _resize_preview(self, center):
+        screen = self.screen()
+        area = screen.availableGeometry()
+        self._set_content_height(self.BASE_RESULTS_HEIGHT, screen)
+        x = center.x() - self.width() // 2
+        y = center.y() - self.height() // 2
+        self.move(
+            max(area.left(), min(x, area.right() - self.width() + 1)),
+            max(area.top(), min(y, area.bottom() - self.height() + 1)),
+        )
+
+    def close_preview(self):
+        if self.preview_pane.isHidden():
+            return
+        self._split_sizes = self.results_splitter.sizes()
+        self.preview_pane.clear()
+        self.preview_pane.hide()
+        self._set_content_height(self.BASE_RESULTS_HEIGHT, self.screen())
+        self.move(self._compact_position)
+        self.search_input.setFocus()
+
+    def hideEvent(self, event):  # noqa: N802
+        self.close_preview()
+        super().hideEvent(event)
+
     def open_file(self, file_path: str):
-        if os.path.exists(file_path):
+        if not self._refresh_scope() and self._results_current and self.config.allows(Path(file_path)):
             os.startfile(file_path)
             self.hide()
+
+    def eventFilter(self, watched, event):
+        # QLineEdit processes Return before the parent sees the key.
+        if (
+            watched is self.search_input
+            and event.type() == QEvent.KeyPress
+            and self._activate_selection(event)
+        ):
+            return True
+        return super().eventFilter(watched, event)
+
+    def _activate_selection(self, event) -> bool:
+        if event.key() not in (Qt.Key_Return, Qt.Key_Enter):
+            return False
+        modifiers = event.modifiers() & ~Qt.KeypadModifier
+        if modifiers not in (Qt.NoModifier, Qt.ControlModifier):
+            return False
+        if event.isAutoRepeat() or not self._results_current or not self.scroll_area.isVisible():
+            return True
+        result = self.results_list.get_selected_result()
+        if not self._refresh_scope() and result and self.config.allows(Path(result.file_path)):
+            if modifiers == Qt.NoModifier:
+                self.open_file(result.file_path)
+            elif sys.platform == "win32":
+                import subprocess
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(result.file_path)])
+                self.hide()
+        return True
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Comma and event.modifiers() == Qt.ControlModifier:
             self._show_settings()
+        elif event.key() == Qt.Key_F3 and self.scroll_area.isVisible():
+            if self.preview_pane.isHidden():
+                self.results_list.preview_selected()
+            else:
+                self.close_preview()
+        elif event.key() == Qt.Key_Escape and not self.preview_pane.isHidden():
+            self.close_preview()
         elif event.key() == Qt.Key_Escape:
             self.hide()
-        elif event.key() == Qt.Key_Tab and self.search_input.hasFocus():
-            self.toggle_search_mode()
+        elif (
+            self.hasFocus() or self.results_list.isAncestorOf(QApplication.focusWidget())
+        ) and self._activate_selection(event):
             event.accept()
-        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() == Qt.ControlModifier:
-            result = self.results_list.get_selected_result()
-            if result and os.path.exists(result.file_path):
-                import subprocess
-                if sys.platform == "win32":
-                    subprocess.Popen(["explorer", "/select,", os.path.normpath(result.file_path)])
-                self.hide()
-                event.accept()
-        elif event.key() == Qt.Key_Return or event.key() == Qt.Key_Enter or event.key() == Qt.Key_Space:
-            focus_widget = QApplication.focusWidget()
-            if isinstance(focus_widget, QPushButton) or self.search_input.hasFocus():
-                super().keyPressEvent(event)
-            else:
-                result = self.results_list.get_selected_result()
-                if result:
-                    self.open_file(result.file_path)
         elif event.key() == Qt.Key_Down or (event.key() == Qt.Key_N and event.modifiers() == Qt.ControlModifier):
             self.results_list.select_next()
             self.ensure_selected_visible()
@@ -1154,6 +1248,7 @@ class SearchWindow(QWidget):
         event.accept()
 
     def closeEvent(self, event):
+        self._scope_timer.stop()
         if self._staleness_thread is not None:
             self._staleness_thread.quit()
             self._staleness_thread.wait()
@@ -1171,6 +1266,7 @@ class SearchWindow(QWidget):
             self._update_worker = None
             self._update_thread = None
         if self.search_thread is not None:
+            self.search_worker.cancel()
             self.search_thread.quit()
             self.search_thread.wait()
             self.search_worker.deleteLater()
@@ -1190,15 +1286,20 @@ class SearchWindow(QWidget):
 
     def on_config_changed(self, config: HaydarConfig) -> None:
         previous_folders = list(self._configured_folders)
-        self.config = config
+        # Appearance previews are detached drafts and must never receive lifecycle saves.
+        if self._settings_window is None or config is self._settings_window.config:
+            self.config = config
+            self.preview_pane.config = config
+            if self.search_engine is not None:
+                self.search_engine.config = config
         self._restart_hotkey(config.hotkey)
         self.setWindowOpacity(config.window_opacity / 100.0)
         debounce_ms = getattr(config, "search_debounce_ms", 180)
         self.search_timer.setInterval(max(0, int(debounce_ms)))
-        if hasattr(config, "default_search_mode") and not self.search_input.text().strip():
-            if config.default_search_mode in ("semantic", "keyword"):
-                self.search_mode = config.default_search_mode
-                self._style_mode_button()
+        default_mode = getattr(config, "default_search_mode", None)
+        if default_mode in ("semantic", "keyword") and not self.search_input.text().strip():
+            self.search_mode = default_mode
+            self._style_mode_button()
         if config.always_on_top != self._always_on_top:
             self.hide()
             flags = self.windowFlags()
@@ -1209,7 +1310,12 @@ class SearchWindow(QWidget):
             self.setWindowFlags(flags)
             self.show()
             self._always_on_top = config.always_on_top
-        if list(config.folders) != previous_folders:
+        if list(config.folders) != previous_folders or config.excluded_patterns != self._configured_patterns:
+            self._configured_patterns = list(config.excluded_patterns)
+            self.search_timer.stop()
+            self._invalidate_search()
+            self._empty_state.show()
+            self._set_content_height(self.BASE_EMPTY_HEIGHT)
             self._configured_folders = list(config.folders)
             self.folders_changed_requested.emit(list(config.folders))
 
@@ -1332,42 +1438,7 @@ def create_search_window(config: HaydarConfig, *, store=None) -> SearchWindow:
 
 
 def launch_search_window(config: HaydarConfig):
-    """Compatibility launcher for callers that do not own a Qt event loop."""
-    from haydar.logging_setup import setup_logging
+    """Use the desktop controller, including activation and profile ownership."""
+    from haydar.ui.application import run_gui_application
 
-    setup_logging(console=False)
-    logger = logging.getLogger(__name__)
-
-    try:
-        _configure_qt_dpi_policy()
-        app = QApplication.instance() or QApplication(sys.argv)
-        app.setFont(QFont("Inter", 10))
-        window = create_search_window(config)
-
-        got_sigint = False
-
-        def sigint_handler(signum, frame):
-            nonlocal got_sigint
-            got_sigint = True
-            app.quit()
-
-        signal.signal(signal.SIGINT, sigint_handler)
-
-        timer = QTimer()
-        timer.timeout.connect(lambda: None)
-        timer.start(200)
-        window.toggle()
-
-        try:
-            app.exec()
-        finally:
-            if window._hotkey_listener:
-                window._hotkey_listener.stop()
-
-        if got_sigint:
-            raise KeyboardInterrupt()
-    except KeyboardInterrupt:
-        raise
-    except Exception:
-        logger.exception("Fatal error in search window")
-        raise
+    run_gui_application(config)

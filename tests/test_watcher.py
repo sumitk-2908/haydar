@@ -52,7 +52,7 @@ def clock():
 
 @pytest.fixture
 def config(tmp_haydar):
-    cfg = HaydarConfig()
+    cfg = HaydarConfig(folders=[r"C:\Docs"], excluded_patterns=[])
     cfg.watcher_debounce_seconds = 0.1
     return cfg
 

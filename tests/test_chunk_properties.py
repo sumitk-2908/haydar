@@ -1,3 +1,4 @@
+import pytest
 from hypothesis import given, settings
 from hypothesis.strategies import integers, text
 
@@ -8,6 +9,10 @@ _chunk_text = IndexingEngine._chunk_text
 @settings(max_examples=200)
 @given(content=text(), chunk_size=integers(min_value=10, max_value=500), overlap=integers(min_value=0, max_value=49))
 def test_chunk_offsets_always_valid(content, chunk_size, overlap):
+    if overlap >= chunk_size:
+        with pytest.raises(ValueError):
+            _chunk_text(content, chunk_size=chunk_size, overlap=overlap)
+        return
     chunks = _chunk_text(content, chunk_size=chunk_size, overlap=overlap)
     for chunk in chunks:
         assert chunk["start_char"] < chunk["end_char"]

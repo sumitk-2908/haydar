@@ -38,7 +38,12 @@ from watchdog.events import (
 )
 from watchdog.observers import Observer
 
-from haydar.config import ALL_INDEXABLE_EXTENSIONS, HaydarConfig, is_excluded
+from haydar.config import (
+    ALL_INDEXABLE_EXTENSIONS,
+    HaydarConfig,
+    is_excluded,
+    redirected,
+)
 from haydar.indexer.engine import IndexingEngine
 
 logger = logging.getLogger(__name__)
@@ -262,7 +267,7 @@ class _WatchEventHandler(FileSystemEventHandler):
     def _should_index(self, filepath: Path) -> bool:
         if not self._is_indexable(filepath):
             return False
-        return not is_excluded(filepath, self.config.excluded_patterns)
+        return self.config.allows(filepath, available=False)
 
     # -- events ------------------------------------------------------------
 
@@ -340,11 +345,12 @@ class SerializedWriter:
         """Signal the consumer and join it, so no write outlives the watcher."""
         self._stop.set()
         self.queue.close()
-        thread, self._thread = self._thread, None
+        thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout)
             if thread.is_alive():
-                logger.warning("Watcher writer did not stop within %.1fs.", timeout)
+                raise TimeoutError("Watcher is still writing. Retry settings after it stops.")
+        self._thread = None
 
     @property
     def running(self) -> bool:
@@ -428,9 +434,9 @@ class FileWatcher:
         handler = _WatchEventHandler(self.config, self.queue)
 
         watched: list[str] = []
-        for folder in self.config.folders:
+        for folder in self.config.roots():
             folder_path = Path(folder)
-            if folder_path.exists() and folder_path.is_dir():
+            if folder_path.is_dir() and not redirected(folder_path) and not is_excluded(folder_path, self.config.excluded_patterns):
                 observer.schedule(handler, str(folder_path), recursive=True)
                 watched.append(folder)
                 logger.info(f"Watching folder: {folder}")
@@ -457,10 +463,13 @@ class FileWatcher:
 
     def stop(self) -> None:
         """Stop and join the observer, drain-stop the writer, release the engine."""
-        observer, self._observer = self._observer, None
+        observer = self._observer
         if observer is not None:
             observer.stop()
-            observer.join()
+            observer.join(timeout=5)
+            if observer.is_alive():
+                raise TimeoutError("Watcher is still stopping. Retry settings shortly.")
+            self._observer = None
         # Ordered after the observer so no event can be queued once the writer
         # has been told to stop.
         self.writer.stop()
@@ -476,10 +485,10 @@ class FileWatcher:
 
 def install_autostart() -> None:
     """Create a .bat file in the Windows Startup folder to run the watcher on login."""
-    startup_dir = Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-    startup_dir.mkdir(parents=True, exist_ok=True)
+    from haydar.config import get_watcher_startup_path
 
-    bat_path = startup_dir / "haydar_watcher.bat"
+    bat_path = get_watcher_startup_path()
+    bat_path.parent.mkdir(parents=True, exist_ok=True)
 
     import sys
     if getattr(sys, "frozen", False):

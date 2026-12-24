@@ -145,35 +145,23 @@ def test_cli_fail_suppresses_duplicate_log_path(capsys, monkeypatch):
     assert "Test error. Full log: /mock/haydar.log" in captured.out
     assert captured.out.count("Full log:") == 1
 
-def test_ui_on_search_error_appends_log_path(monkeypatch):
-    from pathlib import Path
-
-    class DummyWindow:
-        def __init__(self):
-            class StatusLabel:
-                def setText(self, text):
-                    self.text = text
-                def setAccessibleDescription(self, text):
-                    self.acc = text
-                def setStyleSheet(self, s):
-                    pass
-                def show(self):
-                    pass
-            self.status_label = StatusLabel()
-            self.BASE_ERROR_HEIGHT = 160
-
-        def _set_content_height(self, h):
-            pass
-
-    monkeypatch.setattr("haydar.config.get_log_path", lambda: Path("/mock/haydar.log"))
-
+@pytest.mark.parametrize("already_included", [False, True])
+def test_ui_on_search_error_appends_log_path(qtbot, tmp_haydar, monkeypatch, already_included):
+    from haydar.config import HaydarConfig, get_log_path
     from haydar.ui.window import SearchWindow
-    dummy = DummyWindow()
-    SearchWindow.on_search_error(dummy, "Search failed.")
 
-    assert "Search failed." in dummy.status_label.text
-    assert "Full log:" in dummy.status_label.text
-    assert "haydar.log" in dummy.status_label.text
+    monkeypatch.setattr(SearchWindow, "_start_update_check", lambda self: None)
+    monkeypatch.setattr(SearchWindow, "_start_staleness_check", lambda self: None)
+    window = SearchWindow(HaydarConfig(folders=[]))
+    qtbot.addWidget(window)
+
+    expected = f"Search failed.\nFull log: {get_log_path()}"
+    window.on_search_error(expected if already_included else "Search failed.")
+
+    assert window._error_detail_label.text() == expected
+    assert window.status_label.accessibleDescription() == f"Error: {expected}"
+    window.close()
+
 
 def test_gui_main_fatal_error_messagebox(monkeypatch):
 

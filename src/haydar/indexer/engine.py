@@ -5,9 +5,8 @@ The design constraints this file exists to satisfy:
 * **Memory is bounded by the window, not the corpus.** Discovery is a generator
   and reconciliation uses a SQLite generation counter, so indexing a million
   files costs the same working set as indexing a thousand.
-* **The writer lock is held per flush, never across the crawl.** Extraction,
-  hashing, OCR, and embedding all happen outside the lock, so search is never
-  waiting on indexing.
+* **One process owns the profile.** Crawls and watcher writes serialize
+  through commit. Search in that process never takes the engine write lock.
 * **A committed batch is durable.** Vectors are written first, then cache rows
   in one transaction. If the cache write fails the run fails loudly, because the
   alternative is silently forgetting files whose vectors exist.
@@ -27,17 +26,25 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import Enum
+from functools import wraps
 from pathlib import Path
 
 from haydar.config import (
     ALL_INDEXABLE_EXTENSIONS,
     IMAGE_EXTENSIONS,
     HaydarConfig,
+    collapse_roots,
     get_size_category,
     is_excluded,
+    redirected,
 )
 from haydar.indexer.cache import CacheEntry, CacheWriteError, FileCache
-from haydar.indexer.extractors import Disposition, extract
+from haydar.indexer.extractors import (
+    Disposition,
+    extract,
+    extraction_hash,
+    file_identity,
+)
 from haydar.search.store import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -235,6 +242,41 @@ class _LegacyCancelAdapter(JobControl):
         return self.cancel_requested or self.pause_requested
 
 
+def _scope_stamp(config: HaydarConfig) -> str:
+    import json
+
+    from haydar.config import HAYDAR_DIR
+
+    policy = [2, str(HAYDAR_DIR), config.roots(), config.excluded_patterns]
+    return hashlib.sha256(json.dumps(policy).encode()).hexdigest()
+
+
+def maintenance_due(config: HaydarConfig) -> bool:
+    from haydar.config import DB_DIR
+
+    try:
+        return (DB_DIR / "verified-scope").read_text() != _scope_stamp(config)
+    except OSError:
+        return any((DB_DIR / name).exists() for name in ("haydar_cache.db", "chroma.sqlite3"))
+
+
+# One process has one active profile. Serialize extraction through commit so
+# watcher events cannot be overwritten by an older generation finishing later.
+_writer = threading.RLock()
+
+
+def _serialized(method):
+    @wraps(method)
+    def write(self, *args, **kwargs):
+        with _writer:
+            if self._closed:
+                raise RuntimeError("Indexing engine is closed.")
+            self.config.check_revision()
+            return method(self, *args, **kwargs)
+
+    return write
+
+
 class IndexingEngine:
     def __init__(
         self,
@@ -246,6 +288,7 @@ class IndexingEngine:
         self._allow_download = allow_download
         self._store: VectorStore | None = store
         self.cache = FileCache()
+        self._closed = False
 
     @property
     def store(self) -> VectorStore:
@@ -257,9 +300,8 @@ class IndexingEngine:
     def _acquire_index_lock(self, *, blocking: bool):
         """Process-exclusive lock around every write path.
 
-        Held per flush rather than for a whole crawl, so a long index never
-        blocks the watcher or a second writer for longer than one batch. Search
-        reads never acquire this lock at all.
+        The profile lease covers all workers. This additional legacy lock
+        protects each flush. Search reads never acquire it.
 
         ``blocking=False`` fails fast so a duplicate full index reports a clear
         message; ``blocking=True`` waits so watcher updates serialize instead of
@@ -288,10 +330,6 @@ class IndexingEngine:
 
     # -- discovery ---------------------------------------------------------
 
-    def _configured_roots(self) -> list[str]:
-        """Normalized configured folders, for containment checks."""
-        return [FileCache._normalize(folder) for folder in self.config.folders]
-
     def discover_pending_images(
         self,
         control: JobControl,
@@ -313,7 +351,6 @@ class IndexingEngine:
         never proved absence and has no reconciliation authority.
         """
         extensions = only_extensions or frozenset(IMAGE_EXTENSIONS)
-        roots = self._configured_roots()
         discovered = 0
 
         for abs_path in self.cache.iter_pending_images(
@@ -321,13 +358,8 @@ class IndexingEngine:
         ):
             if control.should_stop:
                 return
-            if roots:
-                normalized = FileCache._normalize(abs_path)
-                if not any(normalized.startswith(root) for root in roots):
-                    continue
-
             filepath = Path(abs_path)
-            if is_excluded(filepath, self.config.excluded_patterns):
+            if not self.config.allows(filepath):
                 continue
             try:
                 file_stat = filepath.stat()
@@ -370,9 +402,9 @@ class IndexingEngine:
                 self.cache.mark_seen(seen_batch, generation)
                 seen_batch.clear()
 
-        for folder_path in self.config.folders:
+        for folder_path in self.config.roots():
             folder = Path(folder_path)
-            if not folder.exists() or not folder.is_dir():
+            if not folder.is_dir() or redirected(folder) or is_excluded(folder, self.config.excluded_patterns):
                 continue
 
             def _on_error(exc):
@@ -387,6 +419,7 @@ class IndexingEngine:
                 dirs[:] = [
                     d for d in dirs
                     if not is_excluded(Path(root) / d, self.config.excluded_patterns)
+                    and not redirected(Path(root) / d)
                 ]
 
                 # Light-first per-directory order keeps counts moving steadily
@@ -413,7 +446,7 @@ class IndexingEngine:
                         file_stat = filepath.stat()
                     except OSError:
                         continue
-                    if not filepath.is_file():
+                    if not filepath.is_file() or redirected(filepath):
                         continue
 
                     abs_path = str(filepath.absolute())
@@ -451,6 +484,7 @@ class IndexingEngine:
         control: JobControl | None = None,
         *,
         refresh_ocr: bool = False,
+        retries: int = 2,
     ) -> ExtractionResult:
         filepath = discovered.path
         filepath_str = str(filepath)
@@ -473,6 +507,7 @@ class IndexingEngine:
                 )
 
             try:
+                before = file_identity(filepath)
                 file_hash = self._compute_hash(filepath)
             except OSError as e:
                 return ExtractionResult(
@@ -489,6 +524,16 @@ class IndexingEngine:
                 )
 
             outcome = extract(filepath, file_hash=file_hash, refresh_ocr=refresh_ocr)
+            current = filepath.stat()
+            if (before != file_identity(filepath) or discovered.size != current.st_size
+                    or discovered.mtime != current.st_mtime):
+                if retries and config.allows(filepath):
+                    return self._extract_worker(
+                        DiscoveredFile(filepath, current.st_mtime, current.st_size),
+                        config, force, control, refresh_ocr=refresh_ocr, retries=retries - 1,
+                    )
+                return ExtractionResult(filepath_str, None, [], Disposition.TRANSIENT_ERROR,
+                                        detail="File changed during extraction")
             if outcome.disposition is not Disposition.CONTENT:
                 return ExtractionResult(
                     filepath_str, file_hash, [], outcome.disposition,
@@ -515,6 +560,19 @@ class IndexingEngine:
 
     # -- the run -----------------------------------------------------------
 
+    @_serialized
+    def purge_scope(self) -> None:
+        """A missing or mismatched success stamp keeps cleanup pending after crashes."""
+        from haydar.config import DB_DIR
+
+        with self._acquire_index_lock(blocking=True):
+            (DB_DIR / "verified-scope").unlink(missing_ok=True)
+            if (DB_DIR / "chroma.sqlite3").exists():
+                self.store.purge_scope(self.config)
+            self.cache.purge_scope(self.config)
+            self.cache.prune_unused_text()
+
+    @_serialized
     def run_job(
         self,
         *,
@@ -590,6 +648,15 @@ class IndexingEngine:
 
         try:
             emit(JobPhase.DISCOVERING)
+            stamp = _scope_stamp(self.config)
+            full = kind in (JobKind.INITIAL, JobKind.REBUILD) and not only_extensions
+            cleanup = full and (maintenance_due(self.config) or self.cache.needs_verification())
+            if cleanup and not control.should_stop:
+                self.purge_scope()
+                if self.cache.needs_verification():
+                    log.info("Verifying previously extracted files.")
+                    snapshot.current_path = "Verifying previously extracted files"
+                    emit(JobPhase.EXTRACTING)
 
             def note_skipped() -> None:
                 snapshot.skipped_unchanged += 1
@@ -724,6 +791,11 @@ class IndexingEngine:
             if snapshot.discovery_complete and kind in (JobKind.INITIAL, JobKind.REBUILD):
                 emit(JobPhase.RECONCILING)
                 self._reconcile(generation, snapshot)
+                if full and (cleanup or snapshot.deleted or force):
+                    self.cache.prune_unused_text()
+                if (full and not snapshot.errors and not self.cache.needs_verification()
+                        and stamp == _scope_stamp(self.config)):
+                    (self.cache.db_path.parent / "verified-scope").write_text(stamp)
 
             snapshot.outcome = JobOutcome.COMPLETE
             emit(JobPhase.COMPLETE)
@@ -890,7 +962,7 @@ class IndexingEngine:
 
     def _reconcile(self, generation: int, snapshot: IndexSnapshot) -> None:
         """Remove entries for files that are gone, after a proven-complete crawl."""
-        stale = self.cache.stale_filepaths(generation, self.config.folders)
+        stale = self.cache.stale_filepaths(generation, [r for r in self.config.roots() if Path(r).is_dir()])
         if not stale:
             return
         logger.info("Removing %d deleted files from the index.", len(stale))
@@ -913,29 +985,22 @@ class IndexingEngine:
         :meth:`run_job`, which reports a typed outcome.
         """
         control = _LegacyCancelAdapter(cancel_event) if cancel_event is not None else JobControl()
-        with self._acquire_run_guard():
-            snapshot = self.run_job(
-                kind=JobKind.REBUILD if force else JobKind.INITIAL,
-                force=force,
-                control=control,
-                progress_callback=progress_callback,
-            )
-        return snapshot.to_stats()
-
-    @contextmanager
-    def _acquire_run_guard(self):
-        """Fail fast if another full index already owns the writer lock.
-
-        This is a short probe, not a lock held across the run: batches take the
-        lock individually so the watcher and search are never blocked for long.
-        """
+        # Retain the legacy CLI's fast failure for older builds in a flush.
         with self._acquire_index_lock(blocking=False):
             pass
-        yield
+        snapshot = self.run_job(
+            kind=JobKind.REBUILD if force else JobKind.INITIAL,
+            force=force,
+            control=control,
+            progress_callback=progress_callback,
+        )
+        return snapshot.to_stats()
 
+    @_serialized
     def index_file(self, filepath: Path) -> bool:
         """Index or re-index a single file (watcher path)."""
-        if not filepath.exists() or not filepath.is_file():
+        self.config.refresh_scope()
+        if not self.config.allows(filepath):
             return False
 
         ext = filepath.suffix.lower()
@@ -983,6 +1048,7 @@ class IndexingEngine:
             logger.exception("Could not index %s", filepath)
             return False
 
+    @_serialized
     def remove_file(self, filepath: Path) -> None:
         """Remove a file from the index."""
         abs_path = str(filepath.absolute())
@@ -1019,15 +1085,16 @@ class IndexingEngine:
 
         unindexed = 0
         visited = 0
-        for folder_path in folders:
+        for folder_path in collapse_roots(folders):
             folder = Path(folder_path)
-            if not folder.is_dir():
+            if not folder.is_dir() or redirected(folder) or is_excluded(folder, config.excluded_patterns):
                 continue
 
             for root, dirs, files in os.walk(folder):
                 dirs[:] = [
                     name for name in dirs
                     if not is_excluded(Path(root) / name, config.excluded_patterns)
+                    and not redirected(Path(root) / name)
                 ]
                 for name in files:
                     if visited >= cap:
@@ -1050,6 +1117,8 @@ class IndexingEngine:
         """Release resources (the SQLite cache connection)."""
         with suppress(Exception):
             self.cache.close()
+        self._closed = True
+        self._store = None
 
     def __enter__(self) -> IndexingEngine:
         return self
@@ -1061,6 +1130,8 @@ class IndexingEngine:
     def _chunk_text(text: str, chunk_size: int, overlap: int) -> list[dict]:
         """Split text into overlapping word chunks, retaining original offsets."""
         import re
+        if type(chunk_size) is not int or type(overlap) is not int or not 0 <= overlap < chunk_size:
+            raise ValueError("chunk_overlap must be nonnegative and smaller than chunk_size")
         word_spans = [(m.start(), m.end(), m.group()) for m in re.finditer(r'\S+', text)]
         chunks = []
 
@@ -1095,16 +1166,7 @@ class IndexingEngine:
 
     @staticmethod
     def _compute_hash(filepath: Path) -> str:
-        """Compute MD5 hash of first 8KB concatenated with file size."""
-        file_size = filepath.stat().st_size
-        hasher = hashlib.md5()
-
-        with open(filepath, 'rb') as f:
-            chunk = f.read(8192)
-            hasher.update(chunk)
-
-        hasher.update(str(file_size).encode('utf-8'))
-        return hasher.hexdigest()
+        return extraction_hash(filepath)
 
 
 @dataclass

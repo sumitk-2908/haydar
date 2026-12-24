@@ -20,9 +20,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if (Test-Path requirements-lock.txt) { pip install -r requirements-lock.txt }
-          pip install -e .[dev,ocr] "pytest-qt>=4.0" "hypothesis>=6.0"
+          pip install -e ".[dev,ocr]"
       - name: Lint with ruff
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ scripts/
       - name: Type check with mypy
         run: mypy src/haydar
 
@@ -42,7 +42,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if (Test-Path requirements-lock.txt) { pip install -r requirements-lock.txt }
-          pip install -e .[dev,ocr] "pytest-qt>=4.0" "hypothesis>=6.0"
+          pip install -e ".[dev,ocr]"
       - name: Fetch ripgrep (verified)
         run: python scripts/pull-rg.py
       - name: Run tests
@@ -70,8 +70,11 @@ jobs:
       - name: Verify packaged OCR adapter
         run: |
           $output = & dist/haydar/haydar-cli.exe ocr-status 2>&1
+          if ($LASTEXITCODE) { throw "Packaged CLI failed" }
           $output | Out-Host
           if ($output -match "Python OCR adapter is not installed") { throw "Packaged CLI is missing pytesseract" }
+      - name: Probe GUI startup in a disposable profile
+        run: python scripts/packaged_startup_probe.py --exe dist/haydar/haydar.exe
       - name: Upload EXE artifacts
         uses: actions/upload-artifact@v4
         with:

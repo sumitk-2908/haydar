@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import nullcontext
+from functools import wraps
 from pathlib import Path
 
 import typer
@@ -32,6 +34,7 @@ from haydar import __version__
 from haydar.config import (
     DB_DIR,
     HAYDAR_DIR,
+    ConfigFormatError,
     HaydarConfig,
     _default_folders,
 )
@@ -54,6 +57,27 @@ app = typer.Typer(
 )
 
 
+def _profile_command(command):
+    """Acquire before loading lifecycle state, including legacy watch launches."""
+    from haydar.ownership import ProfileBusy, profile_writer
+
+    @wraps(command)
+    def run(*args, **kwargs):
+        name = command.__name__
+        independent = (
+            (name == "search" and (kwargs.get("query") is None or kwargs.get("mode") == "keyword"))
+            or (name == "show_config" and all(v is None for v in kwargs.values()))
+            or (name == "uninstall" and kwargs.get("dry_run"))
+        )
+        try:
+            with nullcontext() if independent else profile_writer(f"haydar {name}"):
+                return command(*args, **kwargs)
+        except (ProfileBusy, ConfigFormatError, OSError, ValueError) as exc:
+            _fail(exc)
+
+    return run
+
+
 def _banner() -> None:
     """Print the Haydar banner."""
     rprint(
@@ -70,6 +94,7 @@ def _banner() -> None:
 
 
 @app.command()
+@_profile_command
 def init(
     folders: list[str] | None = typer.Option(
         None,
@@ -87,28 +112,19 @@ def init(
 
     config = HaydarConfig.load()
 
-    if folders:
-        # Validate provided folders
-        validated = []
-        for f in folders:
-            p = Path(f).resolve()
-            if p.is_dir():
-                validated.append(str(p))
-            else:
-                _warning(f"Skipping '{f}' because it is not a valid directory.")
-        for v in validated:
-            if v not in config.folders:
-                config.folders.append(v)
-    else:
-        # Default to the user's common document folders
-        defaults = _default_folders()
-        if not defaults:
-            _fail(Exception("No default folders were found. Specify folders with `--folders`."))
+    from haydar.config import validate_folder
 
-        for d in defaults:
-            if d not in config.folders:
-                rprint(f"Adding [cyan]{d}[/cyan] to the Haydar index...")
-                config.folders.append(d)
+    if folders:
+        if not config.folders_configured and not config.search_ready:
+            config.folders = []
+        for folder in folders:
+            try:
+                config.folders.append(validate_folder(folder))
+            except ValueError as exc:
+                _warning(f"Skipping {exc}")
+        config.folders = config.roots()
+    elif not config.folders and not config.folders_configured and not config.search_ready:
+        config.folders = _default_folders()
 
     if not config.folders:
         _fail(Exception("No folders are configured for indexing."))
@@ -134,7 +150,7 @@ def init(
                 status.update(f"[cyan]{escape(event.message)}")
 
             SetupCoordinator(config).prepare_search(progress_callback=report)
-        rprint("[green]+[/green] Search is ready.\n")
+        rprint("[green]+[/green] Search prerequisites verified.\n")
     except Exception as exc:
         if not getattr(exc, "hint", None):
             exc.hint = "Your configuration was saved. Run `haydar-cli.exe init` again to retry."
@@ -168,6 +184,8 @@ def init(
         elif snapshot.outcome is JobOutcome.CANCELLED:
             lifecycle.transition("cancelled")
 
+        if snapshot.outcome is not JobOutcome.COMPLETE:
+            raise RuntimeError(snapshot.error_message or "Indexing did not complete.")
         rprint("")
         _print_index_stats(snapshot.to_stats())
         if snapshot.ocr_deferred:
@@ -180,7 +198,7 @@ def init(
         rprint("[dim]Run [bold]haydar-cli.exe search 'query'[/bold] to search from here.[/dim]")
     except Exception as exc:
         if not getattr(exc, "hint", None):
-            exc.hint = "Search is ready; indexing can be resumed by running this command again."
+            exc.hint = "Run this command again to resume indexing."
         _fail(exc)
 
 
@@ -188,6 +206,7 @@ def init(
 
 
 @app.command()
+@_profile_command
 def search(
     query: str | None = typer.Argument(
         None,
@@ -201,13 +220,21 @@ def search(
     mode: str = typer.Option(
         "semantic",
         "--mode", "-m",
-        help="Search mode: 'semantic' (meaning-based) or 'keyword' (ripgrep exact match).",
+        help="Search mode: 'semantic' (meaning-based) or 'keyword' (case-insensitive ripgrep pattern).",
     ),
 ) -> None:
     """Search your files -- by content, semantically."""
+    if query is None:
+        from haydar.ui.window import launch_search_window
+
+        launch_search_window(HaydarConfig.load())
+        return
+
     config = HaydarConfig.load()
     _check_ready(config)
 
+    if limit is not None and not 1 <= limit <= 50:
+        _fail(ValueError("Search limit must be between 1 and 50."))
     if limit is None:
         limit = config.results_limit
 
@@ -222,56 +249,54 @@ def search(
             "results cover indexed files only.[/dim]"
         )
 
-    if query is None:
-        # Launch floating UI
-        rprint("[dim]Launching search UI...[/dim]")
-        try:
-            from haydar.ui.window import launch_search_window
+    # CLI search
+    try:
+        from haydar.search.hybrid import HybridSearch, SearchError
 
-            launch_search_window(config)
-        except ImportError as exc:
-            exc.hint = "Run `haydar-cli.exe search 'your query'` for CLI search."
-            _fail(exc)
-    else:
-        # CLI search
-        try:
-            from haydar.search.hybrid import HybridSearch
+        searcher = HybridSearch(config)
 
-            searcher = HybridSearch(config)
-            results = searcher.search(query, limit=limit, mode=mode)
+        results = []
+        for event in searcher.events(query, limit, mode):
+            if event.status == "error":
+                raise SearchError(event.error)
+            if event.status == "complete":
+                results = event.results
+                if event.warnings:
+                    _warning("Some paths could not be searched. " + event.warnings[0])
 
-            if not results:
-                rprint(f"\n[yellow]No results found for '{query}'[/yellow]")
-                raise typer.Exit(0)
+        if not results:
+            rprint(f"\n[yellow]No results found for '{escape(query)}'[/yellow]")
+            raise typer.Exit(0)
 
-            rprint(f"\n[bold]Results for:[/bold] [cyan]{query}[/cyan]\n")
+        rprint(f"\n[bold]Results for:[/bold] [cyan]{escape(query)}[/cyan]\n")
 
-            table = Table(show_header=True, header_style="bold cyan", show_lines=True)
-            table.add_column("#", style="dim", width=3)
-            table.add_column("File", style="bold")
-            table.add_column("Path", style="dim")
-            table.add_column("Snippet", max_width=60)
-            table.add_column("Score", justify="right", style="green")
+        table = Table(show_header=True, header_style="bold cyan", show_lines=True)
+        table.add_column("#", style="dim", width=3)
+        table.add_column("File", style="bold")
+        table.add_column("Path", style="dim")
+        table.add_column("Snippet", max_width=60)
+        table.add_column("Score", justify="right", style="green")
 
-            for i, result in enumerate(results, 1):
-                table.add_row(
-                    str(i),
-                    result.filename,
-                    result.folder,
-                    result.snippet[:120] + "..." if len(result.snippet) > 120 else result.snippet,
-                    f"{result.score:.2f}",
-                )
+        for i, result in enumerate(results, 1):
+            table.add_row(
+                str(i),
+                escape(result.filename),
+                escape(result.folder),
+                escape(result.snippet),
+                f"{result.score:.2f}",
+            )
 
-            console.print(table)
+        console.print(table)
 
-        except Exception as exc:
-            _fail(exc)
+    except Exception as exc:
+        _fail(exc)
 
 
 # -- haydar watch ---------------------------------------------------------------
 
 
 @app.command()
+@_profile_command
 def watch(
     install_autostart: bool = typer.Option(
         False,
@@ -281,7 +306,7 @@ def watch(
     wait: bool = typer.Option(
         False,
         "--wait",
-        help="Wait for an in-progress initial index to finish instead of exiting.",
+        help="Legacy option. An active profile owner must exit before watch can start.",
     ),
 ) -> None:
     """Start the background file watcher daemon."""
@@ -302,24 +327,11 @@ def watch(
 
     lifecycle = IndexLifecycle(config)
     if not lifecycle.is_watcher_eligible:
-        # The gate is never bypassed: starting now would race the initial crawl
-        # for the writer lock.
-        state = config.initial_index_state
-        if not wait:
-            rprint(
-                f"[yellow]The initial index is {state}; the watcher cannot start yet.[/yellow]"
-            )
-            rprint(
-                "[dim]Launch haydar.exe to finish indexing, or re-run with --wait.[/dim]"
-            )
-            raise typer.Exit(1)
-
-        rprint(f"[dim]Initial index is {state}; waiting for it to finish...[/dim]")
-        import time
-
-        while not IndexLifecycle(HaydarConfig.load()).is_watcher_eligible:
-            time.sleep(2.0)
-        config = HaydarConfig.load()
+        # Waiting while owning the profile would prevent anyone from finishing it.
+        rprint(f"[yellow]The initial index is {config.initial_index_state}; "
+               "the watcher cannot start yet.[/yellow]")
+        rprint("[dim]Launch haydar.exe to finish indexing.[/dim]")
+        raise typer.Exit(1)
 
     _banner()
     rprint("[bold]Starting file watcher...[/bold]")
@@ -343,6 +355,7 @@ def watch(
 
 
 @app.command()
+@_profile_command
 def status() -> None:
     """Show setup readiness, index progress, watcher eligibility, and OCR state."""
     config = HaydarConfig.load()
@@ -413,6 +426,7 @@ def status() -> None:
 
 
 @app.command(name="config")
+@_profile_command
 def show_config(
     add_folder: str | None = typer.Option(
         None,
@@ -441,11 +455,13 @@ def show_config(
     changed = False
 
     if add_folder:
-        p = Path(add_folder).resolve()
-        if not p.is_dir():
-            _fail(Exception(f"'{add_folder}' is not a valid directory."))
-        folder_str = str(p)
-        if folder_str not in config.folders:
+        from haydar.config import contains, validate_folder
+
+        try:
+            folder_str = validate_folder(add_folder)
+        except ValueError as exc:
+            _fail(exc)
+        if not any(contains(root, folder_str) for root in config.roots()):
             config.folders.append(folder_str)
             rprint(f"[green]+[/green] Added: {folder_str}")
             changed = True
@@ -453,36 +469,44 @@ def show_config(
             rprint(f"[yellow]Already indexed: {folder_str}[/yellow]")
 
     if remove_folder:
-        p = Path(remove_folder).resolve()
-        folder_str = str(p)
-        if folder_str in config.folders:
+        from haydar.config import identity
+        folder_str = next((f for f in config.folders if identity(f) == identity(remove_folder)), "")
+        if folder_str:
             config.folders.remove(folder_str)
             rprint(f"[green]+[/green] Removed: {folder_str}")
             changed = True
         else:
-            rprint(f"[yellow]Not in index: {folder_str}[/yellow]")
+            rprint(f"[yellow]Not in index: {remove_folder}[/yellow]")
 
-    if set_hotkey:
-        config.hotkey = set_hotkey
-        rprint(f"[green]+[/green] Hotkey set to: {set_hotkey}")
+    if set_hotkey is not None:
+        config.hotkey = set_hotkey.strip()
         changed = True
 
-    if set_model:
-        config.embedding_model = set_model
-        rprint(f"[green]+[/green] Model set to: {set_model}")
+    if set_model is not None:
+        config.embedding_model = set_model.strip()
         changed = True
 
     if changed:
+        config.settings_revision += 1
         config.save()
+        if add_folder or remove_folder:
+            from haydar.indexer.engine import IndexingEngine, maintenance_due
+            if maintenance_due(config):
+                try:
+                    with IndexingEngine(config) as engine:
+                        engine.purge_scope()
+                except Exception as exc:
+                    _fail(RuntimeError(f"Settings saved. Index cleanup pending. {exc}"))
         rprint("[dim]Config saved.[/dim]")
     else:
-        # Just show current config
+        from haydar.config import CONFIG_PATH
+
         _banner()
-        rprint(f"[bold]Config file:[/bold] [dim]{config.__class__.__name__}[/dim]")
+        rprint(f"[bold]Config file:[/bold] [dim]{escape(str(CONFIG_PATH))}[/dim]")
         rprint(f"  [dim]Embedding model:[/dim]  {config.embedding_model}")
         rprint(f"  [dim]Hotkey:[/dim]           {config.hotkey}")
-        rprint(f"  [dim]Chunk size:[/dim]       {config.chunk_size} tokens")
-        rprint(f"  [dim]Chunk overlap:[/dim]    {config.chunk_overlap} tokens")
+        rprint(f"  [dim]Chunk size:[/dim]       {config.chunk_size} words")
+        rprint(f"  [dim]Chunk overlap:[/dim]    {config.chunk_overlap} words")
         rprint(f"  [dim]Debounce:[/dim]         {config.watcher_debounce_seconds}s")
         rprint(f"\n[bold]Folders ({len(config.folders)}):[/bold]")
         for folder in config.folders:
@@ -498,6 +522,7 @@ def show_config(
 
 
 @app.command()
+@_profile_command
 def reindex(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation."),
 ) -> None:
@@ -583,6 +608,7 @@ def _render_ocr_readiness(info: TesseractInfo) -> None:
 
 
 @ocr_app.command("status")
+@_profile_command
 def ocr_status_command() -> None:
     """Show text recognition readiness and how many images are waiting."""
     info = detect_tesseract()
@@ -617,6 +643,7 @@ def ocr_status_command() -> None:
 
 
 @ocr_app.command("install")
+@_profile_command
 def ocr_install_command(
     force: bool = typer.Option(
         False, "--force", help="Reinstall even when an engine is already active."
@@ -656,6 +683,7 @@ def ocr_install_command(
 
 
 @ocr_app.command("backfill")
+@_profile_command
 def ocr_backfill_command() -> None:
     """Index images that were deferred or read by an older engine."""
     info = detect_tesseract()
@@ -750,6 +778,7 @@ def ocr_status() -> None:
 
 
 @app.command("update-check")
+@_profile_command
 def update_check(
     force: bool = typer.Option(
         False,
@@ -792,6 +821,7 @@ def update_check(
 
 
 @app.command()
+@_profile_command
 def uninstall(
     remove_data: bool = typer.Option(
         False,
@@ -819,8 +849,9 @@ def uninstall(
     import shutil
     import time
 
-    startup_dir = Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-    bat_path = startup_dir / "haydar_watcher.bat"
+    from haydar.config import get_watcher_startup_path
+
+    bat_path = get_watcher_startup_path()
 
     rprint("[bold]Uninstalling Haydar...[/bold]\n")
 
@@ -931,33 +962,6 @@ def launch_ui() -> None:
     from haydar.gui_main import main
 
     main()
-
-
-def _ensure_ripgrep() -> None:
-    """Ensure ripgrep is available for keyword search; fetch it if missing.
-
-    Failure is non-fatal: keyword search will be unavailable but semantic
-    search still works, so we warn rather than abort init.
-    """
-    from haydar.config import RIPGREP_DIR, HaydarConfigError, get_rg_path
-
-    try:
-        get_rg_path()
-        return
-    except HaydarConfigError:
-        pass
-
-    rprint("[dim]Fetching ripgrep (for keyword search)...[/dim]")
-    try:
-        from haydar.ripgrep import ensure_ripgrep
-
-        path = ensure_ripgrep(RIPGREP_DIR)
-        rprint(f"[green]>[/green] ripgrep ready at [dim]{path}[/dim]")
-    except Exception as exc:
-        _warning(
-            f"Could not fetch ripgrep: {exc}. Keyword search will be unavailable; "
-            "semantic search still works."
-        )
 
 
 def _fail(exc: Exception) -> None:

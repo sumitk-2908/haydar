@@ -10,7 +10,7 @@ from haydar.indexer.engine import IndexingEngine
 def test_index_5k_files_no_exception(tmp_haydar):
     config = HaydarConfig(initialized=True)
     config.excluded_patterns = []
-    temp_dir = tmp_haydar / "project"
+    temp_dir = tmp_haydar.parent / "project"
     temp_dir.mkdir()
     config.folders = [str(temp_dir)]
 
@@ -35,7 +35,7 @@ def test_index_5k_files_no_exception(tmp_haydar):
 def test_incremental_reindex_skips_unchanged(tmp_haydar):
     config = HaydarConfig(initialized=True)
     config.excluded_patterns = []
-    temp_dir = tmp_haydar / "project"
+    temp_dir = tmp_haydar.parent / "project"
     temp_dir.mkdir()
     config.folders = [str(temp_dir)]
 
@@ -58,7 +58,7 @@ def test_incremental_reindex_skips_unchanged(tmp_haydar):
 def test_deleted_file_invalidation_at_scale(tmp_haydar):
     config = HaydarConfig(initialized=True)
     config.excluded_patterns = []
-    temp_dir = tmp_haydar / "project"
+    temp_dir = tmp_haydar.parent / "project"
     temp_dir.mkdir()
     config.folders = [str(temp_dir)]
 

@@ -1021,8 +1021,8 @@ def get_install_instructions() -> str:
     )
     if not _any_asset_is_reviewed():
         return (
-            "Image text search needs Tesseract OCR (version 4 or newer). "
-            "Follow these steps to enable it:\n\n"
+            "Image text search needs an OCR engine. Haydar cannot install one for you "
+            "in this build. To use Tesseract OCR (version 4 or newer), follow these steps.\n\n"
             "Step 1 — Download the Windows installer\n"
             "Open the Tesseract project's official installation guide:\n"
             "https://tesseract-ocr.github.io/tessdoc/Installation.html\n"
@@ -1033,7 +1033,7 @@ def get_install_instructions() -> str:
             "language data is checked. Haydar includes everything else.\n\n"
             "Step 3 — Verify in PowerShell\n"
             "Run this command to confirm Tesseract is installed:\n"
-            "\"C:\\Program Files\\Tesseract-OCR\\tesseract.exe\" --version\n"
+            "& \"C:\\Program Files\\Tesseract-OCR\\tesseract.exe\" --version\n"
             "Expected output: tesseract v4.x or v5.x (or newer).\n\n"
             "Step 4 — Restart Haydar\n"
             "Quit Haydar from the system tray and launch it again. "

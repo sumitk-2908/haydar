@@ -1,34 +1,33 @@
-# verify.ps1 - Verify a Haydar EXE against its published SHA-256 checksum.
-#
-# Usage:
-#   .\verify.ps1                           # verifies .\haydar.exe (the app)
-#   .\verify.ps1 -Path .\haydar-cli.exe    # verifies the optional expert CLI
-#
-# The matching "<name>.sha256" file must sit next to the EXE. Exit code 0 means
-# the download is intact; 1 means a mismatch or missing file.
+# Check an unsigned installer or portable ZIP against its adjacent .sha256 file.
+# Example: .\verify.ps1 -Path .\haydar-win-x64.zip
 
 [CmdletBinding()]
 param(
-    [string]$Path = "haydar.exe"
+    [string]$Path = "Haydar-Setup-x64.exe"
 )
 
 $ErrorActionPreference = "Stop"
 
-if (-not (Test-Path -LiteralPath $Path)) {
+if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
     Write-Host "File not found: $Path" -ForegroundColor Red
     exit 1
 }
 
 $checksumFile = "$Path.sha256"
-if (-not (Test-Path -LiteralPath $checksumFile)) {
+if (-not (Test-Path -LiteralPath $checksumFile -PathType Leaf)) {
     Write-Host "Checksum file not found: $checksumFile" -ForegroundColor Red
     exit 1
 }
 
 $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
 
-# Accept both "<hash>" and "<hash>  filename" formats.
-$expected = ((Get-Content -LiteralPath $checksumFile -Raw).Trim() -split '\s+')[0].ToLower()
+$assetName = [IO.Path]::GetFileName($Path)
+$line = ([string](Get-Content -LiteralPath $checksumFile -Raw)).Trim()
+$escapedName = [regex]::Escape($assetName)
+if ($line -notmatch "^([0-9a-f]{64})(?:[ \t]+\*?$escapedName)?$") {
+    throw "Invalid SHA-256 checksum or filename for $assetName."
+}
+$expected = $Matches[1]
 
 if ($actual -eq $expected) {
     Write-Host "OK: $Path matches its SHA-256 checksum." -ForegroundColor Green

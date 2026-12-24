@@ -6,7 +6,9 @@ modules do ``from haydar.config import DB_DIR`` (binding a copy). To isolate
 tests from the real ``~/.haydar`` we monkeypatch every module-level copy.
 """
 
+import importlib
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -22,11 +24,11 @@ def _never_delete_the_real_profile(monkeypatch):
     an ordinary assertion error. This turns it into a loud, harmless failure
     instead.
     """
-    real_root = __import__("pathlib").Path.home() / ".haydar"
+    real_root = Path.home() / ".haydar"
     real_rmtree = shutil.rmtree
 
     def guarded_rmtree(path, *args, **kwargs):
-        resolved = __import__("pathlib").Path(str(path)).expanduser()
+        resolved = Path(str(path)).expanduser()
         if resolved == real_root or real_root in resolved.parents:
             raise AssertionError(
                 f"a test tried to delete the real Haydar profile at {resolved}; "
@@ -74,7 +76,10 @@ def tmp_haydar(tmp_path, monkeypatch):
         config, "OCR_CURRENT_POINTER", ocr / "current.json", raising=False
     )
 
-    # Patch copies captured by other modules if they are already imported.
+    # The watcher script lives outside the data root, including with HAYDAR_HOME.
+    monkeypatch.setattr(config, "get_watcher_startup_path", lambda: root / "haydar_watcher.bat")
+
+    # Patch copies captured by other modules.
     for mod_name, names in {
         "haydar.indexer.cache": {"DB_DIR": db},
         "haydar.indexer.extractors": {"CACHE_DIR": cache},
@@ -84,7 +89,6 @@ def tmp_haydar(tmp_path, monkeypatch):
         "haydar.cli": {"HAYDAR_DIR": root, "DB_DIR": db},
         "haydar.logging_setup": {"LOG_DIR": logs},
         "haydar.ocr": {
-
             "OCR_DIR": ocr,
             "OCR_VERSIONS_DIR": ocr_versions,
             "OCR_STAGING_DIR": ocr_staging,
@@ -92,8 +96,6 @@ def tmp_haydar(tmp_path, monkeypatch):
         },
     }.items():
         try:
-            import importlib
-
             mod = importlib.import_module(mod_name)
         except Exception:
             continue
@@ -101,3 +103,17 @@ def tmp_haydar(tmp_path, monkeypatch):
             monkeypatch.setattr(mod, attr, value, raising=False)
 
     return root
+
+
+@pytest.fixture
+def real_rg(tmp_haydar, monkeypatch):
+    from haydar.config import HaydarConfigError, get_rg_path
+
+    try:
+        return get_rg_path()  # CI provisions a verified copy in the source tree.
+    except HaydarConfigError:
+        binary = shutil.which("rg")
+        if not binary:
+            pytest.skip("ripgrep unavailable")
+        monkeypatch.setattr("haydar.config.get_rg_path", lambda: Path(binary))
+        return Path(binary)

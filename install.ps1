@@ -5,19 +5,14 @@
 # and the co-located optional haydar-cli.exe.
 [CmdletBinding()]
 param(
-    [string]$Repo = "sumitk-2908/haydar",
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._+-]*$')]
     [string]$Version = "latest",
     [switch]$Yes
 )
 
 $ErrorActionPreference = "Stop"
 
-function Normalize-Version ([string]$ver) {
-    if ([string]::IsNullOrWhiteSpace($ver)) { return "" }
-    $ver = $ver.Trim().ToLowerInvariant()
-    if ($ver -match "^(?:.*? )?v?([\d\.]+(?:-[a-z0-9]+)?)$") { return $matches[1] }
-    return $ver
-}
+$Repo = "sumitk-2908/haydar"
 
 function Get-TempRoot {
     foreach ($candidate in @($env:TEMP, $env:TMP, [IO.Path]::GetTempPath())) {
@@ -64,8 +59,12 @@ try {
     Invoke-WebRequest -Uri "$base/$installerAsset" -OutFile $stagedInstaller
     Invoke-WebRequest -Uri "$base/$checksumAsset" -OutFile $stagedSum
 
-    $expected = ((Get-Content -LiteralPath $stagedSum -Raw).Trim() -split '\s+')[0]
-    if ($expected -notmatch '^[0-9a-fA-F]{64}$') { throw "The checksum for $installerAsset is not a valid SHA-256 value." }
+    $line = ([string](Get-Content -LiteralPath $stagedSum -Raw)).Trim()
+    $escapedName = [regex]::Escape($installerAsset)
+    if ($line -notmatch "^([0-9a-f]{64})(?:[ \t]+\*?$escapedName)?$") {
+        throw "Invalid SHA-256 checksum or filename for $installerAsset."
+    }
+    $expected = $Matches[1]
     $actual = (Get-FileHash -LiteralPath $stagedInstaller -Algorithm SHA256).Hash
     if ($actual -ne $expected) { throw "Checksum mismatch for $installerAsset." }
     Write-Host "Verified $installerAsset." -ForegroundColor Green

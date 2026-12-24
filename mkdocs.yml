@@ -4,6 +4,12 @@ site_url: https://sumitk-2908.github.io/haydar/
 repo_url: https://github.com/sumitk-2908/haydar
 repo_name: sumitk-2908/haydar
 
+# Keep local design and evaluation notes outside the published user guide.
+exclude_docs: |
+  haydar-design-lab.html
+  haydar-test-query-benchmark.md
+  implementation-plan.md
+
 theme:
   name: material
   palette:

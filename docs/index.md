@@ -1,39 +1,22 @@
 # Haydar
 
-**Fast, local semantic file search for Windows.**
+Haydar searches the contents of files on Windows. Press **Ctrl+Space**, type what you remember, and open a result or read it in the preview pane.
 
-Haydar finds files by what they contain, not just by filename. It combines on-device AI embeddings with exact-text keyword search, keeps the index on your computer, and puts a floating search window a keystroke away. No file content is sent to a cloud service and there are no API costs.
+| What you remember | Mode | Example |
+| --- | --- | --- |
+| The subject of a document | **Semantic** ranks indexed passages by meaning. | `working without internet` |
+| A phrase, error message or function name | **Keyword** runs a case-insensitive ripgrep pattern against files on disk. | `retry_queue` |
 
-Download `haydar.exe`, run it, and search. Setup happens on first launch.
+## Start here
 
-## Features
+1. [Install Haydar](installation.md) using the Windows installer or portable ZIP.
+2. Check the selected folders. Haydar starts with **Documents** when available, downloads the model and finishes the first index before opening search.
+3. [Try a search](quick-start.md), preview a match with **F3** and double-click it to open the file.
 
-- **Semantic search** finds related content by meaning, even when the query and document use different words.
-- **Keyword search** uses ripgrep for fast exact-text matches.
-- **Broad file support** covers PDF, DOCX, text, Markdown, source code, and optional image OCR.
-- **Fully local operation** stores models, extracted content, and the vector index under your user profile.
-- **Floating desktop UI** opens with `Ctrl+Space` and closes with `Esc`.
-- **Live indexing** watches configured folders for new, changed, and deleted files.
-- **Optional command line** supports automation and scripting workflows.
+Search runs on your computer. Haydar stores extracted text, the index and settings in your [local profile](configuration.md). First setup needs network access for the model. The packaged desktop app also checks GitHub Releases for updates unless you disable that setting.
 
-[Install Haydar](installation.md){ .md-button .md-button--primary }
+## Explore the implementation
 
-[Follow the quick start](quick-start.md){ .md-button }
-
-## What first launch does
-
-1. Haydar selects your **Documents** folder. Everything else is opt-in, and larger locations are size-checked and confirmed before they are added.
-2. It prepares search: the embedding model (about 80 MB, downloaded once) and keyword search.
-3. **Search opens as soon as it is ready** — before indexing has finished.
-4. Indexing continues in the background, and each committed batch becomes searchable immediately. Partial results improve as it progresses.
-5. Indexing can be paused, cancelled, and resumed. After a failure or a restart it recovers automatically and keeps the work already committed.
-
-## How It Works
-
-1. Haydar crawls the folders you choose and excludes known build, cache, and system directories.
-2. It extracts text, splits it into overlapping chunks, and creates local vector embeddings.
-3. Semantic queries search ChromaDB while keyword queries search the configured folders with ripgrep.
-4. The search window presents the best matching file, folder, snippet, and score.
-
-!!! note "Windows application"
-    Haydar targets 64-bit Windows 10 and Windows 11. Python is only required when installing from source.
+- [Architecture](architecture.md) follows a file from discovery to a search result and explains how interrupted work resumes.
+- [Performance](performance.md) distinguishes extraction benchmarks from end-to-end measurements.
+- [Contributor guide](https://github.com/sumitk-2908/haydar/blob/master/CONTRIBUTING.md) covers source setup, automated checks and packaging.

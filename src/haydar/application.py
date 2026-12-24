@@ -14,7 +14,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from haydar.config import HaydarConfig
+from haydar.config import HaydarConfig, SettingsRevision
 from haydar.indexer.engine import IndexSnapshot
 from haydar.indexer.jobs import IndexJobCoordinator
 from haydar.lifecycle import IndexLifecycle
@@ -72,6 +72,8 @@ class ApplicationService:
         self._watcher_factory = watcher_factory
         self._watcher: WatcherHandle | None = None
         self._watcher_lock = threading.RLock()
+        self._settings_lock = threading.RLock()
+        self._changing_settings = False
 
     # -- shared store & warm-up --------------------------------------------
 
@@ -136,6 +138,10 @@ class ApplicationService:
 
     def start_initial_index_if_due(self) -> str | None:
         """Apply the launch policy for the initial crawl."""
+        from haydar.indexer.engine import maintenance_due
+
+        if self.config.initial_index_state == "complete" and maintenance_due(self.config):
+            return self.jobs.start_initial()
         if not self.config.folders:
             logger.info("No folders configured; skipping the initial index.")
             return None
@@ -185,7 +191,7 @@ class ApplicationService:
             # Explicitly disabled (tests, headless callers).
             return False
         with self._watcher_lock:
-            if self._watcher is not None:
+            if self._changing_settings or self._watcher is not None:
                 return False
             if not self.jobs.is_watcher_eligible:
                 logger.debug(
@@ -232,31 +238,56 @@ class ApplicationService:
 
     def stop_watcher(self) -> None:
         with self._watcher_lock:
-            handle, self._watcher = self._watcher, None
-        if handle is None:
-            return
-        stop = getattr(handle.watcher, "stop", None)
-        if callable(stop):
-            try:
-                stop()
-            except Exception:
-                logger.exception("Could not stop the file watcher cleanly")
+            if self._watcher is None:
+                return
+            stop = getattr(self._watcher.watcher, "stop", None)
+            if callable(stop) and stop() is False:
+                raise TimeoutError("The watcher is still stopping. Retry settings shortly.")
+            self._watcher = None
 
     def apply_folder_change(self, folders: list[str]) -> None:
-        """Persist a new folder set and schedule the work it implies.
+        from dataclasses import replace
 
-        Order matters: the old observer is stopped and joined first so it cannot
-        write against the previous folder snapshot, then completion is
-        invalidated, then a fresh crawl starts. The watcher restarts on its own
-        once that crawl reaches a safe terminal state.
-        """
-        self.stop_watcher()
-        self.jobs.cancel()
-        self.jobs.wait_for_terminal(timeout=30)
+        with self._settings_lock:
+            self.apply_settings(replace(SettingsRevision.capture(self.config), folders=tuple(folders)))
 
-        self.lifecycle.mark_folders_configured(folders)
-        self.lifecycle.invalidate_initial_completion()
-        self.jobs.start_initial()
+    def apply_settings(self, revision: SettingsRevision) -> None:
+        """Validate before draining. A failed commit leaves the old scope active."""
+        with self._settings_lock:
+            self.config.check_revision()
+            draft = revision.apply_to(self.config)
+            scope_changed = (
+                draft.folders != self.config.folders
+                or draft.excluded_patterns != self.config.excluded_patterns
+            )
+            restart = scope_changed or any(
+                getattr(draft, key) != getattr(self.config, key)
+                for key in ("watcher_debounce_seconds", "chunk_size", "chunk_overlap", "embedding_model")
+            )
+            if not restart:
+                self.config.publish(revision)
+                return
+
+            with self._watcher_lock:
+                self._changing_settings = True
+                watching = self.watcher_running
+            running = self.config.initial_index_state == "running"
+            try:
+                with self.jobs.settings_change():
+                    self.jobs.cancel()
+                    self.stop_watcher()
+                    if not self.jobs.wait_for_terminal(timeout=30):
+                        raise TimeoutError("Indexing is still stopping. Retry settings shortly.")
+                    self.config.publish(revision)
+            finally:
+                self._changing_settings = False
+                if watching and self.config.settings_revision == revision.base:
+                    self.start_watcher_if_eligible()
+
+            if scope_changed or running:
+                self.jobs.start_initial()
+            elif watching:
+                self.start_watcher_if_eligible()
 
     # -- shutdown ----------------------------------------------------------
 

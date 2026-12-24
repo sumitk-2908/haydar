@@ -80,21 +80,20 @@ the Tesseract section of `THIRD_PARTY_NOTICES.md`.
 
 ## Unsigned executables
 
-**Status:** accepted for now.
-
-Release EXEs are not code-signed, so Windows SmartScreen warns on first launch.
-A certificate is a recurring cost; the mitigation is published SHA-256 checksums
-plus `verify.ps1`, documented in `README.md` and `docs/installation.md`.
+Unsigned Windows distribution is an accepted release policy. SmartScreen may
+display a warning. The installer and portable ZIP each ship with a SHA-256
+checksum. `SHA256SUMS.txt` covers both packages, the PowerShell scripts and the
+notices. See [download verification](docs/installation.md#verify-your-download).
+These checks detect changes relative to the published hashes. They do not
+authenticate the publisher or protect against simultaneous replacement of
+a download and its hash.
 
 ---
 
-## Packaged-GUI startup is proven only in CI
+## Packaged GUI startup requires a separate check
 
-**Status:** by design, but worth knowing.
-
-`scripts/packaged_startup_probe.py` runs the frozen `haydar.exe` offscreen in a
-throwaway profile and gates the release on it. It cannot run in the normal test
-suite, because it needs a PyInstaller artifact only the build job produces —
-`tests/test_packaging.py` covers the same report and rules against the
-unpackaged entry point instead. A packaging regression is therefore caught at
-release time, not on a pull request.
+The release workflow runs `scripts/packaged_startup_probe.py` against a
+PyInstaller build in a throwaway profile. It checks startup through the
+beginning of setup. The normal test suite exercises the source entry point
+and the report validation rules in `tests/test_packaging.py`. To check the
+frozen application locally, follow the [build instructions](CONTRIBUTING.md#build-docs-and-packages).

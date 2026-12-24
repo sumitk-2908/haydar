@@ -10,7 +10,7 @@ from haydar.indexer.engine import IndexingEngine
 
 def _assert_directory_pruned(tmp_haydar, excluded_name: str, *, custom: bool = False):
     """Assert an excluded subtree is absent while its sibling is indexed."""
-    corpus = tmp_haydar / f"corpus-{excluded_name.strip('.')}"
+    corpus = tmp_haydar.parent / f"corpus-{excluded_name.strip('.')}"
     excluded = corpus / excluded_name
     included = corpus / "documents"
     excluded.mkdir(parents=True)
