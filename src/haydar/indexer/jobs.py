@@ -16,7 +16,7 @@ import logging
 import secrets
 import threading
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 
 from haydar.config import IMAGE_EXTENSIONS, HaydarConfig
@@ -87,6 +87,7 @@ class IndexJobCoordinator:
         self._terminal = threading.Event()
         self._terminal.set()
         self._retried_this_launch = False
+        self._catch_up_pending = False
 
     def _default_engine_factory(self, cfg: HaydarConfig) -> IndexingEngine:
         store = self._store_provider() if self._store_provider is not None else None
@@ -153,6 +154,17 @@ class IndexJobCoordinator:
         """Run a catch-up pass without touching initial-crawl completion."""
         return self._start(kind=JobKind.INCREMENTAL, force=False)
 
+    def watcher_failed(self, reason: str) -> None:
+        self._publish(IndexSnapshot(kind=JobKind.INCREMENTAL, phase=JobPhase.FAILED,
+                                    outcome=JobOutcome.FAILED, error_message=reason))
+
+    def catch_up(self) -> str:
+        with self._lock:
+            if self.is_running:
+                self._catch_up_pending = True
+                return self._run_id or ""
+            return self._start(kind=JobKind.INCREMENTAL, force=False, authoritative=True)
+
     def start_ocr_backfill(self, ocr_version: str) -> str:
         """Index images that were deferred or processed by an older OCR engine.
 
@@ -186,6 +198,7 @@ class IndexJobCoordinator:
         force: bool,
         only_extensions: frozenset[str] | None = None,
         ocr_version: str = "",
+        authoritative: bool = False,
     ) -> str:
         with self._lock, ExitStack() as ownership:
             ownership.enter_context(profile_writer("Haydar indexing", shared=True))
@@ -201,12 +214,10 @@ class IndexJobCoordinator:
 
             # Only a full crawl owns the persisted initial-index lifecycle.
             # Incremental and OCR jobs must not regress a completed crawl.
-            if kind in (JobKind.INITIAL, JobKind.REBUILD):
+            if kind is JobKind.INITIAL:
                 if self.lifecycle.state == "running":
                     self.lifecycle.recover_interrupted_run()
-                if force and self.lifecycle.state == "complete":
-                    self.lifecycle.transition("running")
-                elif self.lifecycle.state != "running":
+                if self.lifecycle.state != "running":
                     if self.lifecycle.state == "complete":
                         self.lifecycle.invalidate_initial_completion()
                     self.lifecycle.transition("running")
@@ -216,7 +227,7 @@ class IndexJobCoordinator:
 
             thread = threading.Thread(
                 target=self._run,
-                args=(run_id, kind, force, only_extensions, ocr_version, lease),
+                args=(run_id, kind, force, only_extensions, ocr_version, lease, authoritative),
                 name=f"haydar-index-{run_id}",
                 daemon=True,
             )
@@ -232,11 +243,15 @@ class IndexJobCoordinator:
 
     def pause(self) -> None:
         """Request a pause. The state changes only once the worker acknowledges."""
-        self._control.request_pause()
+        with self._lock:
+            self._catch_up_pending = False
+            self._control.request_pause()
 
     def cancel(self) -> None:
         """Request cancellation, forfeiting deletion reconciliation for this run."""
-        self._control.request_cancel()
+        with self._lock:
+            self._catch_up_pending = False
+            self._control.request_cancel()
 
     def wait_for_terminal(self, timeout: float | None = None) -> bool:
         """Block until the current run reaches a terminal state."""
@@ -249,6 +264,7 @@ class IndexJobCoordinator:
         recovers it to ``paused`` and resumes safely, which is why leaving it is
         correct rather than forcing a state the data may not have reached.
         """
+        self._catch_up_pending = False
         if not self.is_running:
             return True
         self.pause()
@@ -271,25 +287,25 @@ class IndexJobCoordinator:
         only_extensions: frozenset[str] | None,
         ocr_version: str,
         lease: ExitStack,
+        authoritative: bool,
     ) -> None:
         def progress(snapshot: IndexSnapshot) -> None:
             if snapshot.outcome is None:
                 self._publish(snapshot)
 
-        engine = None
         try:
-            engine = self._engine_factory(self.config)
-            snapshot = engine.run_job(
-                kind=kind,
-                force=force,
-                control=self._control,
-                on_snapshot=progress,
-                on_committed=progress,
-                only_extensions=only_extensions,
-                ocr_version=ocr_version,
-                run_id=run_id,
-            )
-            self._apply_outcome(kind, snapshot)
+            with closing(self._engine_factory(self.config)) as engine:
+                snapshot = engine.run_job(
+                    kind=kind,
+                    force=force,
+                    control=self._control,
+                    authoritative=authoritative,
+                    on_snapshot=progress,
+                    on_committed=progress,
+                    only_extensions=only_extensions,
+                    ocr_version=ocr_version,
+                    run_id=run_id,
+                )
         except Exception as exc:
             logger.exception("Index job %s crashed", run_id)
             snapshot = replace(
@@ -300,28 +316,29 @@ class IndexJobCoordinator:
                 outcome=JobOutcome.FAILED,
                 error_message=str(exc),
             )
+        try:
             self._apply_outcome(kind, snapshot)
         finally:
-            try:
-                if engine is not None:
-                    engine.close()
-            finally:
-                lease.close()
-                with self._lock:
-                    self._thread = None
-                    self._snapshot = replace(snapshot)
-                    terminal = self._terminal
-                    subscribers = list(self._subscribers)
-                for callback in subscribers:
-                    try:
-                        callback(replace(snapshot))
-                    except Exception:
-                        logger.exception("Index snapshot subscriber failed")
-                terminal.set()
+            lease.close()
+            with self._lock:
+                self._thread = None
+                self._snapshot = replace(snapshot)
+                terminal = self._terminal
+                subscribers = list(self._subscribers)
+            for callback in subscribers:
+                try:
+                    callback(replace(snapshot))
+                except Exception:
+                    logger.exception("Index snapshot subscriber failed")
+            terminal.set()
+            with self._lock:
+                if self._catch_up_pending and not self._changing_settings:
+                    self._catch_up_pending = False
+                    self.catch_up()
 
     def _apply_outcome(self, kind: JobKind, snapshot: IndexSnapshot) -> None:
         """Translate a run outcome into a persisted lifecycle transition."""
-        if kind in (JobKind.INITIAL, JobKind.REBUILD):
+        if kind is JobKind.INITIAL:
             try:
                 if snapshot.outcome is JobOutcome.COMPLETE:
                     self.lifecycle.transition("complete")

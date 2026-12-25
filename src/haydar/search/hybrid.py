@@ -17,6 +17,9 @@ from haydar.search.store import VectorStore
 
 logger = logging.getLogger(__name__)
 
+# All six frozen MiniLM negatives scored below 0.42. This only affects labels.
+WEAK_MATCH_THRESHOLD = 0.42
+
 
 @dataclass
 class SearchResult:
@@ -25,7 +28,7 @@ class SearchResult:
     folder: str
     file_type: str
     snippet: str
-    score: float
+    score: float | None
     modified_time: float
     match_start: int | None = None
     passage: str = ""
@@ -94,9 +97,9 @@ def _parse_rg_line(line: str) -> "SearchResult | None":
         return None
 
 
-def _similarity(distance: float | None) -> float:
-    """Convert cosine distance to a bounded score, treating missing distance as zero."""
-    return 1.0 if distance is None else max(0.0, min(1.0, 1.0 - distance))
+def _similarity(distance: float | None) -> float | None:
+    """Convert cosine distance to a bounded score, preserving unknown distances."""
+    return None if distance is None else max(0.0, min(1.0, 1.0 - distance))
 
 
 class HybridSearch:
@@ -138,7 +141,8 @@ class HybridSearch:
                         query, limit, cancel, token
                     )
                 elif mode == "semantic":
-                    size = limit * 3
+                    budget = 4096
+                    size = min(limit * 3, budget)
                     while not cancel.is_set():
                         rows = self.store.query(query, n_results=size)
                         if cancel.is_set():
@@ -156,10 +160,10 @@ class HybridSearch:
                         if (
                             len(results) >= limit
                             or len(rows) < size
-                            or size >= max(4096, limit * 30)
+                            or size >= budget
                         ):
                             break
-                        size *= 2
+                        size = min(size * 2, budget)
                 else:
                     raise SearchError("Unknown search mode.")
             if not cancel.is_set():
@@ -320,9 +324,11 @@ class HybridSearch:
             score = _similarity(r.get("distance"))
 
             if r["id"] in combined:
-                combined[r["id"]]["_score"] = min(
-                    1.0, combined[r["id"]]["_score"] * 1.1
-                )
+                prior = combined[r["id"]]["_score"]
+                if prior is not None:
+                    combined[r["id"]]["_score"] = min(1.0, prior * 1.1)
+                else:
+                    combined[r["id"]]["_score"] = score
             else:
                 r["_score"] = score
                 combined[r["id"]] = r
@@ -336,14 +342,12 @@ class HybridSearch:
 
             file_path = identity(file_path)
             current_score = r["_score"]
-            if (
-                file_path not in best_per_file
-                or current_score > best_per_file[file_path]["_score"]
-            ):
+            best = best_per_file.get(file_path, {}).get("_score")
+            if best is None or (current_score is not None and current_score > best):
                 best_per_file[file_path] = r
 
         sorted_results = sorted(
-            best_per_file.values(), key=lambda x: x["_score"], reverse=True
+            best_per_file.values(), key=lambda x: x["_score"] if x["_score"] is not None else -1, reverse=True
         )
         top_results = sorted_results[:limit]
 

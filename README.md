@@ -14,7 +14,7 @@ Haydar helps you find a file when you remember what it said but forgot its name.
 
 1. Choose `Haydar-Setup-x64.exe` or `haydar-win-x64.zip` from [GitHub Releases](https://github.com/sumitk-2908/haydar/releases). [Verify the package](docs/installation.md#verify-your-download) against its matching checksum.
 2. Run the installer and launch **Haydar**, or extract the entire ZIP and run `haydar.exe`. Keep the executable with its `_internal` directory.
-3. Review **Folders to search**. A new profile starts with **Documents** when available. Haydar checks ripgrep, downloads the model and indexes the selected folders. Initial setup completes before search opens.
+3. Review **Folders to search**. A new profile starts with **Documents** when available. Choose **Start indexing**. Haydar checks ripgrep, downloads the model and indexes the selected folders. Initial setup completes before search opens.
 4. Type a query, use **↑** and **↓** to select a result, then press **F3** to preview it. Press **Enter** or double-click to open it. **Ctrl+Enter** reveals the file in Explorer. **Esc** closes the preview or hides the window.
 
 Press **Ctrl+Tab** to switch search modes. **Tab** and **Shift+Tab** move between controls.
@@ -32,7 +32,7 @@ You can pause indexing and resume from saved batches. After setup, a background 
 
 The index supports text, Markdown, CSV, source code, PDFs with extractable text and DOCX. [Optional OCR](docs/quick-start.md#image-text-search) adds text from PNG, JPEG and TIFF images. It requires a separate Tesseract installation. Keyword searches read files directly and follow ripgrep's ignore rules.
 
-Search and indexing run locally. The [profile](docs/configuration.md) under `%USERPROFILE%\.haydar` contains extracted text, vectors, settings and logs. Setup downloads model files from Hugging Face. The packaged desktop app checks GitHub Releases for updates by default.
+Search and indexing run locally. The [profile](docs/configuration.md) under `%USERPROFILE%\.haydar` contains extracted text, vectors, settings and logs. Setup downloads model files from Hugging Face. The packaged desktop app checks GitHub Releases for updates by default. Turn checks off in **Settings > Advanced**. See [network activity and removal](docs/configuration.md#network-activity).
 
 ## Engineering overview
 

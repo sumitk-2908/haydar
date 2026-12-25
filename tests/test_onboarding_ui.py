@@ -267,7 +267,8 @@ def test_is_model_cached_rejects_partial_snapshots(tmp_haydar):
     assert _is_model_cached("all-MiniLM-L6-v2", models_dir) is False
 
     weights.write_bytes(b"weights")
-    assert _is_model_cached("all-MiniLM-L6-v2", models_dir) is True
+    # Wrong revision and missing tokenizer/pooling are still incomplete.
+    assert _is_model_cached("all-MiniLM-L6-v2", models_dir) is False
 
 
 def test_is_model_cached_accepts_pytorch_weights_without_safetensors(tmp_haydar):
@@ -279,20 +280,32 @@ def test_is_model_cached_accepts_pytorch_weights_without_safetensors(tmp_haydar)
     snapshot.mkdir(parents=True)
     (snapshot / "config.json").write_text("{}", encoding="utf-8")
     (snapshot / "pytorch_model.bin").write_bytes(b"weights")
+    commit = "a" * 40
+    ref = snapshot.parent.parent / "refs/main"
+    ref.parent.mkdir()
+    ref.write_text(commit)
+    for name in ("modules.json", "tokenizer_config.json", "tokenizer.json"):
+        (snapshot / name).write_text("{}")
+    snapshot.rename(snapshot.with_name(commit))
     assert _is_model_cached("legacy-model", models_dir) is True
 
 
 def test_default_model_prefetcher_filters_unused_weights_and_tracks_dynamic_total(
     tmp_haydar, monkeypatch
 ):
+    from haydar.models import REVISION
     from haydar.setup import _default_model_prefetcher
+
+    cached = iter((False, True))
+    monkeypatch.setattr("haydar.setup._is_model_cached", lambda *args: next(cached))
 
     models_dir = tmp_haydar / "models"
     captured: dict = {}
     events: list[SetupEvent] = []
 
     class _FakeHfApi:
-        def list_repo_files(self, repo_id):
+        def list_repo_files(self, repo_id, revision):
+            assert revision == REVISION
             captured["listed_repo"] = repo_id
             return [
                 "config.json",
@@ -305,7 +318,8 @@ def test_default_model_prefetcher_filters_unused_weights_and_tracks_dynamic_tota
                 "rust_model.ot",
             ]
 
-    def _fake_snapshot_download(*, repo_id, cache_dir, ignore_patterns, max_workers, tqdm_class):
+    def _fake_snapshot_download(*, repo_id, cache_dir, ignore_patterns, max_workers, tqdm_class, **kwargs):
+        assert kwargs["revision"] == REVISION
         captured["repo_id"] = repo_id
         captured["ignore_patterns"] = ignore_patterns
         captured["max_workers"] = max_workers
@@ -353,7 +367,8 @@ def test_build_ignore_patterns_keeps_pytorch_bin_when_no_safetensors(monkeypatch
     from haydar.setup import _build_ignore_patterns
 
     class _FakeHfApi:
-        def list_repo_files(self, repo_id):
+        def list_repo_files(self, repo_id, revision):
+            assert revision is None
             return ["config.json", "pytorch_model.bin", "onnx/model.onnx"]
 
     monkeypatch.setattr("huggingface_hub.HfApi", _FakeHfApi)
@@ -367,7 +382,11 @@ def test_default_model_prefetcher_uses_exact_repo_total_and_eta(
 ):
     from types import SimpleNamespace
 
+    from haydar.models import REVISION
     from haydar.setup import _default_model_prefetcher
+
+    cached = iter((False, True))
+    monkeypatch.setattr("haydar.setup._is_model_cached", lambda *args: next(cached))
 
     models_dir = tmp_haydar / "models"
     events: list[SetupEvent] = []
@@ -376,7 +395,8 @@ def test_default_model_prefetcher_uses_exact_repo_total_and_eta(
     monkeypatch.setattr("haydar.setup.time.monotonic", lambda: clock["now"])
 
     class _FakeHfApi:
-        def model_info(self, repo_id, files_metadata=False):
+        def model_info(self, repo_id, revision, files_metadata=False):
+            assert revision == REVISION
             assert files_metadata is True
             return SimpleNamespace(
                 siblings=[
@@ -390,7 +410,8 @@ def test_default_model_prefetcher_uses_exact_repo_total_and_eta(
                 ]
             )
 
-    def _fake_snapshot_download(*, repo_id, cache_dir, ignore_patterns, max_workers, tqdm_class):
+    def _fake_snapshot_download(*, repo_id, cache_dir, ignore_patterns, max_workers, tqdm_class, **kwargs):
+        assert kwargs["revision"] == REVISION
         # Even though reconstruct_bar starts at total=0 and only reports a small
         # growing total, progress must use the exact 91,000,000-byte total.
         reconstruct_bar = tqdm_class(

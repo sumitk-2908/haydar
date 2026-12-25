@@ -28,16 +28,6 @@ function Remove-KnownAsset([string]$path, [string]$description) {
     try { Remove-Item -LiteralPath $path -Force -ErrorAction Stop; Write-Host "Removed ${description}: $path" -ForegroundColor Green }
     catch { throw "Could not remove $description at '$path'. Close Haydar or its watcher and retry. The file may be locked. $($_.Exception.Message)" }
 }
-function Remove-HaydarData([string]$path) {
-    if (-not $path -or -not (Test-Path -LiteralPath $path)) { Write-Host "Haydar user data not found: $path" -ForegroundColor DarkGray; return }
-    $item = Get-Item -LiteralPath $path -Force
-    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Refusing to recursively remove unsafe data path '$path'."
-    }
-    try { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop; Write-Host "Removed Haydar user data: $path" -ForegroundColor Green }
-    catch { throw "Could not remove Haydar user data at '$path'. Close Haydar or its watcher and retry. A file may be locked. $($_.Exception.Message)" }
-}
-
 if (-not $installDir) { Write-Warning "LOCALAPPDATA is unavailable; install files will be skipped." }
 if (-not $Yes) {
     $interactive = $true
@@ -46,7 +36,7 @@ if (-not $Yes) {
     Write-Host "Haydar uninstall targets:"
     Write-Host "  Install: $installDir"
     Write-Host "  Startup: $autostartFile"
-    if ($willRemoveData) { Write-Host "  Data: $dataDir (WILL BE DELETED)" }
+    if ($willRemoveData) { Write-Host "  Data: $dataDir (WILL BE BACKED UP TO A PRIVATE ZIP AND DELETED)" }
     else { Write-Host "  Data: $dataDir (preserved)" }
     $choices = [Management.Automation.Host.ChoiceDescription[]] @(
         [Management.Automation.Host.ChoiceDescription]::new("&No", "Cancel"),
@@ -57,6 +47,13 @@ if (-not $Yes) {
 
 $writer = $null
 try {
+    if ($willRemoveData -and $dataDir -and (Test-Path -LiteralPath $dataDir)) {
+        if ($env:HAYDAR_HOME) { throw "Custom profile detected. Use haydar-cli.exe uninstall --remove-data directly." }
+        $cli = Join-Path $installDir "haydar-cli.exe"
+        if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw "Haydar CLI unavailable. Data preserved." }
+        & $cli uninstall --remove-data --profile $dataDir --yes
+        if ($LASTEXITCODE -ne 0) { throw "Profile cleanup failed. Review the Haydar CLI message." }
+    }
     if ($dataDir) {
         $writer = [IO.File]::Open("$dataDir.writer.lock", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
         try { $writer.Lock(0, 1) }
@@ -108,12 +105,6 @@ try {
         }
     } catch { Write-Warning "Could not update User PATH; other cleanup was completed. $_" }
 
-    if ($willRemoveData -and $dataDir) {
-        $resolvedData = Resolve-SafePath $dataDir
-        $expectedData = Resolve-SafePath (Join-Path $env:USERPROFILE '.haydar')
-        if (Same-Path $resolvedData $expectedData) { Remove-HaydarData $resolvedData }
-        else { Write-Warning "Unsafe data path; skipped: $dataDir" }
-    }
     Write-Host "Uninstallation complete." -ForegroundColor Green
 } catch { Write-Error $_; exit 1 }
 finally { if ($writer) { $writer.Dispose() } }

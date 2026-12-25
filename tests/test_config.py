@@ -18,7 +18,7 @@ from haydar.config import (
 def test_config_defaults(tmp_path):
     config = HaydarConfig()
     assert config.embedding_model == "all-MiniLM-L6-v2"
-    assert config.chunk_size == 500
+    assert config.chunk_size == 224
     assert config.schema_version == CURRENT_SCHEMA_VERSION
     assert config.config_format_version == CONFIG_FORMAT_VERSION
     assert config.folders_configured is False

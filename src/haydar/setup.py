@@ -23,8 +23,9 @@ from haydar.config import (
     is_excluded,
 )
 from haydar.lifecycle import IndexLifecycle
+from haydar.models import SHA256, local_snapshot, revision_for
 from haydar.ripgrep import ensure_ripgrep
-from haydar.search.store import VectorStore, _model_cache_name
+from haydar.search.store import VectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ class SetupCancelled(Exception):
 
 
 class _Store(Protocol):
-    def get_stats(self) -> dict: ...
+    def verify_readable(self) -> None: ...
 
 
 ProgressCallback = Callable[[SetupProgress], None]
@@ -144,34 +145,9 @@ _SNAPSHOT_IGNORE_PATTERNS: tuple[str, ...] = (
     "train_script.py",
 )
 
-_WEIGHT_FILE_PATTERNS: tuple[str, ...] = ("*.safetensors", "pytorch_model*.bin")
-
 
 def _is_model_cached(model_name: str, models_dir: Path = MODELS_DIR) -> bool:
-    """Return True when a complete snapshot (config + weights) exists locally.
-
-    Checking only for *any* file under ``snapshots/`` falsely treats an
-    interrupted download as complete once tiny metadata files (``README.md``,
-    ``config.json``) finish ahead of the model weights.
-    """
-    expected = models_dir / _model_cache_name(model_name)
-    snapshots_dir = expected / "snapshots"
-    if not snapshots_dir.is_dir():
-        return False
-    for snapshot in snapshots_dir.iterdir():
-        if not snapshot.is_dir():
-            continue
-        config_file = snapshot / "config.json"
-        if not (config_file.is_file() and config_file.stat().st_size > 0):
-            continue
-        has_weights = any(
-            path.is_file() and path.stat().st_size > 0
-            for pattern in _WEIGHT_FILE_PATTERNS
-            for path in snapshot.glob(pattern)
-        )
-        if has_weights:
-            return True
-    return False
+    return local_snapshot(model_name, models_dir) is not None
 
 
 def _format_mb(byte_count: int) -> str:
@@ -209,7 +185,7 @@ def _inspect_model_repo(repo_id: str) -> tuple[list[str], int]:
         api = HfApi()
         model_info_fn = getattr(api, "model_info", None)
         if callable(model_info_fn):
-            info = model_info_fn(repo_id=repo_id, files_metadata=True)
+            info = model_info_fn(repo_id=repo_id, revision=revision_for(repo_id), files_metadata=True)
             siblings = list(getattr(info, "siblings", None) or [])
             if siblings:
                 repo_files = [getattr(s, "rfilename", "") for s in siblings]
@@ -228,11 +204,12 @@ def _inspect_model_repo(repo_id: str) -> tuple[list[str], int]:
                     int(getattr(s, "size", 0) or 0)
                     for s in siblings
                     if getattr(s, "rfilename", "")
+                    and (not revision_for(repo_id) or s.rfilename in SHA256)
                     and not _matches_any_pattern(s.rfilename, patterns)
                 )
                 return patterns, expected_total
 
-        repo_files = api.list_repo_files(repo_id=repo_id)
+        repo_files = api.list_repo_files(repo_id=repo_id, revision=revision_for(repo_id))
         if any(
             name == "model.safetensors" or name.endswith(".safetensors.index.json")
             for name in repo_files
@@ -396,11 +373,17 @@ def _default_model_prefetcher(
 
     snapshot_download(
         repo_id=repo_id,
+        revision=revision_for(repo_id),
+        allow_patterns=list(SHA256) if revision_for(repo_id) else None,
+        force_download=True,
+        etag_timeout=15,
         cache_dir=str(models_dir),
         ignore_patterns=ignore_patterns,
         max_workers=2,
         tqdm_class=_ProgressTqdm,
     )
+    if not _is_model_cached(model_name, models_dir):
+        raise RuntimeError("Incomplete or invalid model snapshot. Retry setup.")
 
 
 def locate_ripgrep() -> Path | None:
@@ -637,7 +620,7 @@ class SetupCoordinator:
             SetupPhase.PREPARING_KEYWORD_SEARCH,
             "Preparing instant keyword search…",
         )
-        rg_path = self._prepare_keyword_search(progress_callback)
+        rg_path = self.prepare_keyword_search(progress_callback)
         self._check_cancelled(cancel_event)
         self._completed(
             progress_callback,
@@ -683,7 +666,7 @@ class SetupCoordinator:
 
     # -- phases ------------------------------------------------------------
 
-    def _prepare_keyword_search(self, progress_callback: ProgressCallback | None) -> Path:
+    def prepare_keyword_search(self, progress_callback: ProgressCallback | None) -> Path:
         """Locate or provision ripgrep, then verify the binary actually runs.
 
         An already-present binary — bundled in the packaged app, or the private
@@ -708,7 +691,13 @@ class SetupCoordinator:
                 ) from exc
 
         try:
-            self._ripgrep_verifier(rg_path)
+            try:
+                self._ripgrep_verifier(rg_path)
+            except Exception:
+                if rg_path.parent != RIPGREP_DIR:
+                    raise
+                rg_path = ensure_ripgrep(RIPGREP_DIR, repair=True)
+                self._ripgrep_verifier(rg_path)
         except SetupError:
             raise
         except Exception as exc:
@@ -761,7 +750,7 @@ class SetupCoordinator:
                 ) from exc
 
         try:
-            store = self._store_factory(self.config, True)
+            store = self._store_factory(self.config, False)
         except Exception as exc:
             logger.exception(
                 "Vector store / embedding model initialization failed for '%s'",
@@ -801,30 +790,16 @@ class SetupCoordinator:
         must survive setup untouched.
         """
         try:
-            store.get_stats()
+            store.verify_readable()
         except Exception as exc:
             raise SetupError(
-                "The search index could not be opened.",
+                "The search index could not answer a test query.",
                 code="collection_unavailable",
                 hint=(
-                    "Close any other running copy of Haydar and try again. Your "
-                    "files are unaffected."
+                    "Close any other running copy of Haydar and try again. If "
+                    "this persists, rebuild the index from Settings."
                 ),
             ) from exc
-
-        capability_check = getattr(store, "verify_readable", None)
-        if callable(capability_check):
-            try:
-                capability_check()
-            except Exception as exc:
-                raise SetupError(
-                    "The search index could not answer a test query.",
-                    code="collection_unavailable",
-                    hint=(
-                        "Close any other running copy of Haydar and try again. If "
-                        "this persists, rebuild the index from Settings."
-                    ),
-                ) from exc
 
     # -- helpers -----------------------------------------------------------
 

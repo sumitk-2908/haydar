@@ -71,8 +71,26 @@ def _profile_command(command):
         )
         try:
             with nullcontext() if independent else profile_writer(f"haydar {name}"):
+                if not independent and name != "uninstall":
+                    from haydar.config import CURRENT_SCHEMA_VERSION
+                    from haydar.search.generations import manifest, problem
+
+                    config = HaydarConfig.load()
+                    if config.schema_version > CURRENT_SCHEMA_VERSION:
+                        raise ConfigFormatError("This index is newer than Haydar. Install the newer version.")
+                    if name not in ("reindex", "status"):
+                        manifest()
+                    if name in ("init", "watch", "search", "ocr") and (
+                        config.schema_version < CURRENT_SCHEMA_VERSION
+                        or (DB_DIR / "active.json").exists()
+                        or (DB_DIR / "pending.json").exists()
+                        or (DB_DIR / "chroma.sqlite3").exists()
+                    ):
+                        issue = problem(config)
+                        if issue:
+                            raise ConfigFormatError(f"{issue} Run haydar-cli.exe reindex --yes.")
                 return command(*args, **kwargs)
-        except (ProfileBusy, ConfigFormatError, OSError, ValueError) as exc:
+        except (ProfileBusy, ConfigFormatError, OSError, ValueError, RuntimeError) as exc:
             _fail(exc)
 
     return run
@@ -161,7 +179,7 @@ def init(
         from haydar.indexer.engine import IndexingEngine, JobControl, JobOutcome
 
         control = JobControl()
-        with IndexingEngine(config, allow_download=True) as engine, Progress(
+        with IndexingEngine(config, allow_download=False) as engine, Progress(
             TextColumn("[progress.description]{task.description}"),
             BarColumn(),
             TextColumn("({task.completed}/{task.total})"),
@@ -283,7 +301,7 @@ def search(
                 escape(result.filename),
                 escape(result.folder),
                 escape(result.snippet),
-                f"{result.score:.2f}",
+                f"{result.score:.2f}" if result.score is not None else "Unknown",
             )
 
         console.print(table)
@@ -338,7 +356,7 @@ def watch(
     rprint(f"[dim]Watching {len(config.folders)} folder(s). Press Ctrl+C to stop.[/dim]\n")
 
     for folder in config.folders:
-        rprint(f"  [cyan]*[/cyan]  {folder}")
+        rprint(f"  [cyan]*[/cyan]  {escape(folder)}")
     rprint("")
 
     try:
@@ -381,6 +399,14 @@ def status() -> None:
         rprint("[dim]Launch haydar.exe to finish setup.[/dim]")
         raise typer.Exit(0)
 
+    from haydar.search.generations import problem
+    from haydar.search.generations import status as index_health
+
+    issue = problem(config)
+    if issue:
+        rprint(f"[yellow]{escape(issue)} Run haydar-cli.exe reindex --yes.[/yellow]")
+        return
+    rprint(escape(index_health(config)))
     try:
         from haydar.search.store import VectorStore
 
@@ -419,7 +445,7 @@ def status() -> None:
     rprint(f"  [dim]Debounce:[/dim]  {config.watcher_debounce_seconds}s")
     rprint("\n[bold]Folders:[/bold]")
     for folder in config.folders:
-        rprint(f"  [cyan]>[/cyan]  {folder}")
+        rprint(f"  [cyan]>[/cyan]  {escape(folder)}")
 
 
 # -- haydar config --------------------------------------------------------------
@@ -505,12 +531,12 @@ def show_config(
         rprint(f"[bold]Config file:[/bold] [dim]{escape(str(CONFIG_PATH))}[/dim]")
         rprint(f"  [dim]Embedding model:[/dim]  {config.embedding_model}")
         rprint(f"  [dim]Hotkey:[/dim]           {config.hotkey}")
-        rprint(f"  [dim]Chunk size:[/dim]       {config.chunk_size} words")
-        rprint(f"  [dim]Chunk overlap:[/dim]    {config.chunk_overlap} words")
+        rprint(f"  [dim]Chunk size:[/dim]       {config.chunk_size} tokens")
+        rprint(f"  [dim]Chunk overlap:[/dim]    {config.chunk_overlap} tokens")
         rprint(f"  [dim]Debounce:[/dim]         {config.watcher_debounce_seconds}s")
         rprint(f"\n[bold]Folders ({len(config.folders)}):[/bold]")
         for folder in config.folders:
-            rprint(f"  [cyan]>[/cyan]  {folder}")
+            rprint(f"  [cyan]>[/cyan]  {escape(folder)}")
         rprint("\n[bold]Size limits:[/bold]")
         for category, limit in config.size_limits.items():
             rprint(f"  [dim]{category}:[/dim]  {limit // (1024 * 1024)} MB")
@@ -527,54 +553,46 @@ def reindex(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation."),
 ) -> None:
     """Force a full re-index of all configured folders."""
+    from haydar.config import CURRENT_SCHEMA_VERSION
+    from haydar.search.generations import problem, rebuild
+
     config = HaydarConfig.load()
-    _check_ready(config)
-
-    rprint("[bold]Starting full re-index...[/bold]\n")
-    rprint("[yellow]! This will re-process all files. It may take a while.[/yellow]\n")
-
-    if not yes and not typer.confirm("Continue?", default=True):
+    if (not config.search_ready and config.schema_version == CURRENT_SCHEMA_VERSION
+            and not problem(config)):
+        _check_ready(config)
+    if not yes and not typer.confirm("Build and verify a new index?", default=True):
         raise typer.Exit(0)
-
-    from haydar.lifecycle import IndexLifecycle
-
-    lifecycle = IndexLifecycle(config)
     try:
-        from haydar.indexer.engine import (
-            IndexingEngine,
-            JobControl,
-            JobKind,
-            JobOutcome,
-        )
-
-        with IndexingEngine(config, allow_download=True) as engine, Progress(
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TextColumn("({task.completed}/{task.total})"),
-            console=console,
-        ) as progress:
-            task = progress.add_task("[cyan]Re-indexing...", total=None)
-            snapshot = engine.run_job(
-                kind=JobKind.REBUILD,
-                force=True,
-                control=JobControl(),
-                progress_callback=lambda done, total: progress.update(
-                    task, completed=done, total=total or None
-                ),
-            )
-
-        if snapshot.outcome is JobOutcome.COMPLETE:
-            if lifecycle.state != "running":
-                lifecycle.transition("running")
-            lifecycle.transition("complete")
-        elif snapshot.outcome is JobOutcome.FAILED:
-            _fail(Exception(snapshot.error_message or "Re-index failed."))
-
-        rprint("")
+        with Progress() as progress:
+            task = progress.add_task("Rebuilding index...", total=None)
+            snapshot = rebuild(config, progress_callback=lambda done, total: progress.update(
+                task, completed=done, total=total or None))
         _print_index_stats(snapshot.to_stats())
-        rprint("\n[green bold]+ Re-index complete![/green bold]")
+        rprint("[green bold]+ Re-index complete![/green bold]")
     except Exception as exc:
         _fail(exc)
+
+
+@app.command("index-rollback")
+@_profile_command
+def index_rollback():
+    """Restore the verified fallback without changing folder preferences."""
+    from haydar.search.generations import rollback
+
+    try:
+        rollback(HaydarConfig.load())
+    except Exception as exc:
+        _fail(exc)
+
+
+@app.command("index-cleanup")
+@_profile_command
+def index_cleanup():
+    """Discard fallback and abandoned generated indexes."""
+    from haydar.search.generations import cleanup
+
+    if typer.confirm("Remove all inactive generated indexes?", default=False):
+        cleanup()
 
 
 # -- haydar ocr -----------------------------------------------------------------
@@ -795,6 +813,9 @@ def update_check(
     now = time.time()
 
     if not force:
+        if not config.update_check_interval_hours:
+            rprint("Update checks are disabled. Use --force for a one-time check.")
+            return
         if now < config.update_check_snoozed_until:
             rprint("Up to date (update notification dismissed temporarily).")
             return
@@ -826,7 +847,10 @@ def uninstall(
     remove_data: bool = typer.Option(
         False,
         "--remove-data",
-        help="Also delete the index and configuration in ~/.haydar (backed up first).",
+        help="Back up and delete the current Haydar profile, including settings and index.",
+    ),
+    profile: Path | None = typer.Option(
+        None, "--profile", help="Require the active profile to match this path before removal.",
     ),
     dry_run: bool = typer.Option(
         False,
@@ -847,10 +871,12 @@ def uninstall(
     about what "uninstall" means. Pass ``--remove-data`` to delete it.
     """
     import shutil
-    import time
+    import uuid
 
     from haydar.config import get_watcher_startup_path
 
+    if profile is not None and profile.absolute() != HAYDAR_DIR:
+        raise ValueError("Requested profile does not match the active Haydar profile.")
     bat_path = get_watcher_startup_path()
 
     rprint("[bold]Uninstalling Haydar...[/bold]\n")
@@ -868,15 +894,20 @@ def uninstall(
         raise typer.Exit(0)
 
     if remove_data and not yes:
-        confirm = typer.confirm("This will permanently delete your Haydar index and configuration. A backup will be saved to your Desktop. Continue?", default=False)
+        confirm = typer.confirm(f"Delete Haydar data in {HAYDAR_DIR}? A private ZIP will remain on your Desktop or in your home folder. Continue?", default=False)
         if not confirm:
             raise typer.Exit(0)
 
     if remove_data and HAYDAR_DIR.exists():
-        timestamp = int(time.time())
+        from haydar.search.maintenance import uninstall_files
+
+        files = uninstall_files(HAYDAR_DIR)
+        identifier = uuid.uuid4().hex
         desktop = Path.home() / "Desktop"
-        backup_dir = desktop if desktop.exists() else Path.home()
-        backup_path = backup_dir / f"haydar_backup_{timestamp}"
+        backup_dir = desktop if desktop.is_dir() else Path.home()
+        if backup_dir.resolve().is_relative_to(HAYDAR_DIR):
+            raise ValueError("Cannot create a backup inside the removal target.")
+        backup_path = backup_dir / f"haydar_backup_{identifier}"
 
         rprint(f"Creating backup of {HAYDAR_DIR}...")
         try:
@@ -888,10 +919,23 @@ def uninstall(
             raise typer.Exit(1)
 
         try:
-            shutil.rmtree(HAYDAR_DIR)
-            rprint(f"[green]+[/green] Deleted {HAYDAR_DIR}")
+            for handler in logging.getLogger().handlers[:]:
+                if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).is_relative_to(HAYDAR_DIR):
+                    logging.getLogger().removeHandler(handler)
+                    handler.close()
+            for file in files:
+                file.unlink()
+            # Only prune directories containing recognized data or created by ensure_dirs().
+            directories = {p for file in files for p in file.parents if p.is_relative_to(HAYDAR_DIR)}
+            directories.update(HAYDAR_DIR / name for name in (
+                "db", "logs", "models", "cache", "bin", "ocr", "ocr/versions", "ocr/staging",
+            ))
+            for folder in sorted(directories, reverse=True):
+                if folder.is_dir() and not any(folder.iterdir()):
+                    folder.rmdir()
+            rprint(f"[green]+[/green] Removed Haydar data from {escape(str(HAYDAR_DIR))}")
         except Exception as e:
-            rprint(f"[red]x[/red] Failed to delete {HAYDAR_DIR}: {e}")
+            _fail(e)
     elif not remove_data:
         rprint(f"[green]+[/green] Kept your index and settings in {HAYDAR_DIR}")
 

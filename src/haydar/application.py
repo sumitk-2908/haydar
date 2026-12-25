@@ -74,6 +74,31 @@ class ApplicationService:
         self._watcher_lock = threading.RLock()
         self._settings_lock = threading.RLock()
         self._changing_settings = False
+        self.recovery_reason = ""
+        self._repair_control = None
+
+    def repair(self):
+        from haydar.indexer.engine import JobControl
+        from haydar.search.generations import rebuild
+
+        with self._settings_lock, self.jobs.settings_change():
+            self._changing_settings = True
+            self._repair_control = JobControl()
+            try:
+                self.jobs.cancel()
+                self.stop_watcher()
+                if not self.jobs.wait_for_terminal(30):
+                    raise TimeoutError("Previous job is still running. Retry repair shortly.")
+                rebuild(self.config, control=self._repair_control)
+                self.set_shared_store(None)
+                self.recovery_reason = ""
+            finally:
+                self._repair_control = None
+                self._changing_settings = False
+
+    def cancel_repair(self):
+        if self._repair_control:
+            self._repair_control.request_cancel()
 
     # -- shared store & warm-up --------------------------------------------
 
@@ -141,7 +166,7 @@ class ApplicationService:
         from haydar.indexer.engine import maintenance_due
 
         if self.config.initial_index_state == "complete" and maintenance_due(self.config):
-            return self.jobs.start_initial()
+            return self.jobs.catch_up()
         if not self.config.folders:
             logger.info("No folders configured; skipping the initial index.")
             return None
@@ -209,6 +234,9 @@ class ApplicationService:
             register = getattr(watcher, "set_overflow_callback", None)
             if callable(register):
                 register(self.request_catch_up)
+            report = getattr(watcher, "set_failure_callback", None)
+            if callable(report):
+                report(self.jobs.watcher_failed)
             start = getattr(watcher, "start", None)
             if callable(start):
                 start(blocking=False)
@@ -228,9 +256,11 @@ class ApplicationService:
         crawl, and a cancelled or paused crawl must not gain deletion
         reconciliation it never earned.
         """
-        if not self.config.folders:
+        if not self.config.folders or self._changing_settings:
             return None
         try:
+            if self.config.initial_index_state == "complete":
+                return self.jobs.catch_up()
             return self.jobs.start_incremental()
         except Exception:
             logger.exception("Could not start the watcher catch-up scan")
@@ -293,5 +323,6 @@ class ApplicationService:
 
     def shutdown(self, timeout: float = 10.0) -> None:
         """Stop the watcher, cooperatively pause indexing, and release stores."""
+        self.jobs.pause()
         self.stop_watcher()
         self.jobs.shutdown(timeout=timeout)

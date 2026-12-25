@@ -89,7 +89,7 @@ def test_watcher_write_paths_acquire_the_shared_lock(tmp_haydar, monkeypatch, tm
     f = tmp_path / "note.txt"
     f.write_text("word " * 50, encoding="utf-8")
 
-    assert eng.index_file(f) is True
+    assert eng.index_file(f) is engine_mod.WriteOutcome.APPLIED
     eng.remove_file(f)
 
     # Both single-file write paths serialise via the blocking lock.

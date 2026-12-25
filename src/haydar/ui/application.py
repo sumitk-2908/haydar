@@ -112,6 +112,7 @@ class _WarmupWorker(QObject):
     """Run one warm semantic query off the GUI thread before handoff."""
 
     finished = Signal()
+    succeeded = Signal()
     failed = Signal(str)
 
     def __init__(self, service: ApplicationService) -> None:
@@ -122,6 +123,7 @@ class _WarmupWorker(QObject):
     def run(self) -> None:
         try:
             self._service.warmup_search()
+            self.succeeded.emit()
         except Exception as exc:
             logger.exception("Search warm-up failed")
             self.failed.emit(str(exc))
@@ -158,6 +160,7 @@ class GuiApplicationController(QObject):
 
     snapshot_received = Signal(object)
     settings_finished = Signal(str)
+    repair_finished = Signal(str)
 
     def __init__(
         self,
@@ -169,6 +172,10 @@ class GuiApplicationController(QObject):
     ) -> None:
         super().__init__()
         self.app = app
+        self._quitting = False
+        self._repairing = False
+        self._clear_on_exit = False
+        self.repair_finished.connect(self._repair_done)
         # Haydar lives in the system tray and SearchWindow uses Qt.Tool, which
         # Qt excludes from lastWindowClosed counting. Leaving this True makes
         # closing SetupWindow (during onboarding handoff) or SettingsWindow exit
@@ -251,11 +258,12 @@ class GuiApplicationController(QObject):
             }}
             """
         )
-        open_action = QAction("Open Haydar\tCtrl+Space", menu)
+        open_action = QAction("Open Haydar", menu)
+        self._tray_open_action = open_action
         open_action.triggered.connect(self.activate_existing_window)
         menu.addAction(open_action)
 
-        mode_action = QAction("Mode: Semantic\tTab", menu)
+        mode_action = QAction("Mode: Semantic\tCtrl+Tab", menu)
         mode_action.triggered.connect(self._toggle_mode_from_tray)
         mode_action.setEnabled(False)
         menu.addAction(mode_action)
@@ -273,7 +281,7 @@ class GuiApplicationController(QObject):
 
         menu.addSeparator()
         quit_action = QAction("Quit", menu)
-        quit_action.triggered.connect(self.app.quit)
+        quit_action.triggered.connect(self.request_quit)
         menu.addAction(quit_action)
 
         tray.setContextMenu(menu)
@@ -287,9 +295,18 @@ class GuiApplicationController(QObject):
         self._tray_toggle_index_action = toggle_index_action
         self._update_tray_state(self.service.snapshot())
 
+    def _sync_hotkey_hint(self, *_args):
+        listener = getattr(self.search_window, "_hotkey_listener", None)
+        hint = ""
+        if listener:
+            hint = "\t" + "+".join(k.strip("<>").title() for k in listener.hotkey.split("+"))
+        if hasattr(self, "_tray_open_action") and _is_alive(self._tray_open_action):
+            self._tray_open_action.setText("Open Haydar" + hint)
+
     def _update_tray_state(self, snapshot: IndexSnapshot) -> None:
         if self._tray_icon is None or not _is_alive(self._tray_icon):
             return
+        self._sync_hotkey_hint()
         self._tray_icon.setToolTip(_format_tray_tooltip(snapshot))
         if self._tray_settings_action is not None:
             self._tray_settings_action.setEnabled(
@@ -300,7 +317,7 @@ class GuiApplicationController(QObject):
             self._tray_mode_action.setEnabled(ready)
             mode = getattr(self.search_window, "search_mode", self.config.default_search_mode)
             label = "Keyword" if mode == "keyword" else "Semantic"
-            self._tray_mode_action.setText(f"Mode: {label}\tTab")
+            self._tray_mode_action.setText(f"Mode: {label}\tCtrl+Tab")
         if self._tray_toggle_index_action is not None:
             if snapshot.outcome is None and not self._onboarding_active:
                 self._tray_indexing_active = True
@@ -370,43 +387,111 @@ class GuiApplicationController(QObject):
     def start(self) -> None:
         """Show onboarding or go straight to search under the strict gate."""
         self._setup_tray_icon()
-        if not self.service.needs_onboarding:
+        if not self.service.needs_onboarding and not self.service.recovery_reason:
             # Complete installs and migrated legacy installs bypass onboarding.
             self._show_search(self.config)
             return
 
         self._onboarding_active = True
         self._pause_exit_pending = False
-        user_paused = (
-            self.config.search_ready
-            and self.config.initial_index_state == "paused"
-            and self.config.initial_index_pause_reason == "user"
-        )
-        auto_start_prereqs = not self.config.search_ready
-        self.setup_window = SetupWindow(
-            self.config,
-            auto_start=auto_start_prereqs,
-        )
+        from haydar.startup_probe import is_probing
+
+        state = self.config.initial_index_state
+        self.setup_window = SetupWindow(self.config, auto_start=False)
         self.setup_window.ready.connect(self._on_prereqs_ready)
         self.setup_window.pause_requested.connect(self._on_pause_indexing)
         self.setup_window.pause_exit_requested.connect(self._on_pause_exit)
         self.setup_window.resume_requested.connect(self._on_resume_setup)
+        self.setup_window.retry_requested.connect(self._retry_stage)
+        self.setup_window.repair_requested.connect(self._repair)
+        self.setup_window.cancelled.connect(self._setup_closed)
         self.setup_window.show()
 
-        if user_paused:
+        if self.service.recovery_reason:
+            self.setup_window.show_recovery(self.service.recovery_reason)
+        elif is_probing():
+            self.setup_window._start_setup_worker()
+        elif not self.config.search_ready or not self.config.folders:
+            self.setup_window.review_folders()
+        elif state == "cancelled" or (
+            state == "paused" and self.config.initial_index_pause_reason == "user"
+        ):
             self.setup_window.show_resumable_pause(
-                "Initial indexing was paused. Resume setup when you're ready."
+                f"Initial indexing was {state}. Resume setup when you're ready."
             )
-        elif not auto_start_prereqs:
-            # Prerequisites are already ready (interrupted crash / not_started /
-            # retryable failure): proceed straight to indexing inside SetupWindow.
-            self._begin_onboarding_indexing(
-                resumed=self.config.initial_index_state in ("paused", "running")
-            )
+        elif state == "failed":
+            self.setup_window.begin_indexing_stage()
+            self.setup_window._on_failed(self.config.initial_index_error or "Indexing failed. Retry setup.")
+        else:
+            self._begin_onboarding_indexing(resumed=state in ("paused", "running"))
+
+    @Slot()
+    def _setup_closed(self):
+        if self._onboarding_active:
+            self.request_quit()
+
+    @Slot(str)
+    def _retry_stage(self, stage):
+        if stage == "warmup":
+            self._begin_warmup()
+        else:
+            self._begin_onboarding_indexing(resumed=True)
+
+    @Slot()
+    def _repair(self):
+        if self._repairing or self._quitting:
+            return
+        self._repairing = True
+        self.service.cancel_index()
+        if self.search_window is not None:
+            self.search_window._invalidate_search()
+            self.search_window.search_input.setEnabled(False)
+            settings = self.search_window._settings_window
+            settings.setEnabled(False)
+            settings.health_label.setText("Building a new index. The previous index stays in place until verification.")
+        elif self.setup_window:
+            self.setup_window.begin_warmup_stage()
+            self.setup_window.title_label.setText("Repairing the index")
+            self.setup_window.status_label.setText("Building and verifying a new index...")
+
+        def run():
+            try:
+                self.service.repair()
+            except Exception as exc:
+                logger.exception("Index repair failed")
+                self.repair_finished.emit(str(exc) or "Repair failed.")
+            else:
+                self.repair_finished.emit("")
+
+        self._settings_queue.submit(run)
+
+    @Slot(str)
+    def _repair_done(self, error):
+        self._repairing = False
+        if self._quitting:
+            return
+        if self.setup_window:
+            if error:
+                self.setup_window.show_recovery(error)
+            else:
+                self._begin_warmup()
+            return
+        window = self.search_window
+        settings = window._settings_window
+        settings.setEnabled(True)
+        window.search_input.setEnabled(True)
+        if error:
+            settings.health_label.setText(error)
+        else:
+            window.reopen_index()
+            settings.refresh_health()
+        self._maybe_start_watcher()
 
     @Slot(object)
     def _on_prereqs_ready(self, config: HaydarConfig) -> None:
         """Called once SetupCoordinator persists search_ready."""
+        if self._quitting:
+            return
         self.config = config
         self.service.config = config
         if self.setup_window is not None and _is_alive(self.setup_window):
@@ -414,10 +499,12 @@ class GuiApplicationController(QObject):
             if verified_store is not None:
                 self.service.set_shared_store(verified_store)
 
-        if not self.service.needs_onboarding:
+        if not self.service.needs_onboarding and not self.service.recovery_reason:
             self._handoff_to_search(config)
             return
-        self._begin_onboarding_indexing(resumed=False)
+        self._begin_onboarding_indexing(
+            resumed=config.initial_index_state in ("paused", "cancelled", "failed", "running")
+        )
 
     @Slot(object)
     def _on_search_ready(self, config: HaydarConfig) -> None:
@@ -442,6 +529,7 @@ class GuiApplicationController(QObject):
                 self.search_window.activateWindow()
         if self.setup_window is not None:
             self.setup_window.close()
+            self._retired_setup = self.setup_window
             self.setup_window = None
 
     def _begin_onboarding_indexing(self, *, resumed: bool = False) -> None:
@@ -453,8 +541,8 @@ class GuiApplicationController(QObject):
                 self.snapshot_received.emit
             )
         if not self.config.folders:
-            # No folders selected: nothing to index, mark complete and warm up.
-            self._begin_warmup()
+            if window:
+                window.review_folders()
             return
         try:
             run_id = (
@@ -478,6 +566,7 @@ class GuiApplicationController(QObject):
     def _on_pause_exit(self) -> None:
         self._pause_exit_pending = True
         self.service.pause_index()
+        self.request_quit()
 
     @Slot()
     def _on_resume_setup(self) -> None:
@@ -485,7 +574,10 @@ class GuiApplicationController(QObject):
         self._begin_onboarding_indexing(resumed=True)
 
     def _begin_warmup(self) -> None:
-        if self._warmup_thread is not None and self._warmup_thread.isRunning():
+        if self._quitting:
+            return
+        if self._warmup_thread is not None:
+            QTimer.singleShot(60, self, self._begin_warmup)
             return
         window = self.setup_window
         if window is not None and _is_alive(window):
@@ -494,17 +586,25 @@ class GuiApplicationController(QObject):
         worker = _WarmupWorker(self.service)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.finished.connect(self._on_warmup_finished)
+        worker.succeeded.connect(self._on_warmup_finished)
+        worker.failed.connect(self._warmup_failed)
         worker.finished.connect(thread.quit)
         thread.finished.connect(self._on_warmup_thread_finished)
         self._warmup_thread = thread
         self._warmup_worker = worker
         thread.start()
 
+    @Slot(str)
+    def _warmup_failed(self, error):
+        if self.setup_window and not self._quitting:
+            self.setup_window._on_failed(f"Semantic search is unavailable. {error}")
+
     @Slot()
     def _on_warmup_finished(self) -> None:
+        if self._quitting:
+            return
         if self._pause_exit_pending:
-            self.app.quit()
+            self.request_quit()
             return
         self._handoff_to_search(self.config)
 
@@ -545,7 +645,15 @@ class GuiApplicationController(QObject):
         settings = getattr(window, "_settings_window", None)
         if settings is not None:
             settings.managed_save = True
+            settings.repair_requested.connect(self._repair)
+            settings.retry_requested.connect(self._on_catch_up_requested)
+            settings.log_requested.connect(self._open_log)
+            settings.clear_requested.connect(self._clear_and_quit)
             settings.save_requested.connect(self._save_settings)
+            if hasattr(window, "finish_hotkey"):
+                self.settings_finished.connect(window.finish_hotkey)
+            self.settings_finished.connect(self._sync_hotkey_hint)
+            self._sync_hotkey_hint()
             self.settings_finished.connect(settings.finish_save)
         elif folders_changed is not None and hasattr(folders_changed, "connect"):
             folders_changed.connect(self._on_folders_changed)
@@ -582,6 +690,13 @@ class GuiApplicationController(QObject):
 
     @Slot(object)
     def _save_settings(self, revision) -> None:
+        if (self.search_window and revision.hotkey != self.config.hotkey
+                and not self.search_window.prepare_hotkey(revision.hotkey)):
+            self.settings_finished.emit(
+                "That shortcut could not be registered. Choose another. You can still use the tray."
+            )
+            return
+
         def commit() -> None:
             try:
                 self.service.apply_settings(revision)
@@ -595,6 +710,8 @@ class GuiApplicationController(QObject):
 
     @Slot()
     def _start_initial_index(self) -> None:
+        if self._quitting:
+            return
         try:
             self.service.start_initial_index_if_due()
         except Exception:
@@ -605,6 +722,8 @@ class GuiApplicationController(QObject):
 
     @Slot(object)
     def _on_snapshot(self, snapshot: IndexSnapshot) -> None:
+        if self._quitting or self._repairing:
+            return
         self._update_tray_state(snapshot)
         # During strict onboarding, progress drives SetupWindow until warm-up.
         if self._onboarding_active:
@@ -616,11 +735,9 @@ class GuiApplicationController(QObject):
                 return
             if snapshot.outcome is JobOutcome.PAUSED:
                 if self._pause_exit_pending:
-                    # Wait until the coordinator has persisted the pause transition
-                    # (it publishes a second snapshot immediately after saving).
                     if self.config.initial_index_state == "paused":
                         self._pause_exit_pending = False
-                        self.app.quit()
+                        self.request_quit()
                     return
                 if setup is not None and _is_alive(setup):
                     done = snapshot.committed_files + snapshot.skipped_unchanged
@@ -638,9 +755,8 @@ class GuiApplicationController(QObject):
                         snapshot.error_message or "Indexing stopped unexpectedly."
                     )
                 return
-            if snapshot.outcome is JobOutcome.CANCELLED and self._pause_exit_pending:
-                self._pause_exit_pending = False
-                self.app.quit()
+            if snapshot.outcome is JobOutcome.CANCELLED and setup is not None:
+                setup.show_resumable_pause("Indexing was cancelled. Resume when ready.")
             return
 
         window = self.search_window
@@ -656,6 +772,9 @@ class GuiApplicationController(QObject):
             window.refresh_layout()
 
         if snapshot.outcome is not None:
+            settings = getattr(window, "_settings_window", None)
+            if settings is not None and settings.isVisible():
+                settings.refresh_health()
             if snapshot.outcome is JobOutcome.COMPLETE:
                 # Context object, so a controller destroyed inside this six-second
                 # window cancels the callback instead of being called after free.
@@ -707,6 +826,10 @@ class GuiApplicationController(QObject):
             os.startfile(str(get_log_path()))
         except OSError:
             logger.exception("Could not open the log file")
+            if self.search_window:
+                self.search_window._settings_window.health_label.setText(
+                    "Could not open the log. Check your default app for .log files."
+                )
 
     def _maybe_start_watcher(self) -> None:
         """Start the watcher only once the service says it is safe."""
@@ -761,6 +884,8 @@ class GuiApplicationController(QObject):
 
     @Slot(object)
     def _on_ocr_installed(self, result) -> None:
+        if self._quitting:
+            return
         version = getattr(result, "version_token", "") or ""
         try:
             # Image-only: non-image cache and vector records are untouched, and
@@ -786,6 +911,67 @@ class GuiApplicationController(QObject):
 
     def _handle_sigint(self, _signum, _frame) -> None:
         self._got_sigint = True
+        self.request_quit()
+
+    @Slot()
+    def _clear_and_quit(self):
+        if not self._repairing and not self._quitting:
+            self._clear_on_exit = True
+            self.request_quit()
+
+    @Slot()
+    def request_quit(self):
+        if self._quitting:
+            return
+        self._quitting = True
+        self.service.cancel_repair()
+        self.service.pause_index()
+        if self._ocr_worker:
+            self._ocr_worker.cancel()
+        if self.setup_window:
+            self.setup_window.stop_workers()
+        if self.search_window:
+            self.search_window.stop_workers()
+        self._stopped = self._settings_queue.submit(self.service.shutdown)
+        self._poll_shutdown()
+
+    def _poll_shutdown(self):
+        from PySide6.QtCore import QThreadPool
+
+        from haydar.ui.settings import SettingsWindow
+
+        waiting = any(thread and thread.isRunning() for thread in (
+            self._warmup_thread, self._ocr_thread
+        ))
+        for window in (self.setup_window, self.search_window, getattr(self, "_retired_setup", None)):
+            if window and _is_alive(window) and window.stop_workers() is False:
+                waiting = True
+        if (waiting or SettingsWindow._active_ocr_jobs or QThreadPool.globalInstance().activeThreadCount() or not self._stopped.done()
+                or self.service.jobs.is_running):
+            QTimer.singleShot(60, self, self._poll_shutdown)
+            return
+        if self._stopped.exception() is not None:
+            logger.warning("Still waiting for watcher shutdown: %s", self._stopped.exception())
+            self._stopped = self._settings_queue.submit(self.service.shutdown)
+            QTimer.singleShot(250, self, self._poll_shutdown)
+            return
+        if self._clear_on_exit:
+            from PySide6.QtWidgets import QMessageBox
+
+            from haydar.search.maintenance import clear_index
+
+            try:
+                shared = self.service.get_shared_store()
+                local = getattr(self.search_window.search_engine, "_store", None)
+                if local and local is not shared:
+                    local.close()
+                if shared:
+                    shared.close()
+                clear_index(self.config)
+            except Exception:
+                logger.exception("Could not clear the index")
+                QMessageBox.warning(self.search_window, "Haydar", "Could not clear all index files. "
+                                    "Check profile permissions and retry after restarting.")
         self.app.quit()
 
     @Slot()
@@ -811,6 +997,10 @@ class GuiApplicationController(QObject):
             self._ocr_thread.quit()
             self._ocr_thread.wait(3000)
 
+        if self.search_window is not None and _is_alive(self.search_window):
+            stop = getattr(self.search_window, "stop_workers", None)
+            if stop:
+                stop()
         if self._onboarding_subscription is not None:
             self._onboarding_subscription.cancel()
             self._onboarding_subscription = None
@@ -818,7 +1008,9 @@ class GuiApplicationController(QObject):
             self._subscription.cancel()
             self._subscription = None
 
-        self._settings_queue.shutdown(wait=True)
+        self._quitting = True
+        self.service.cancel_repair()
+        self._settings_queue.shutdown(wait=False, cancel_futures=True)
         try:
             # On timeout this leaves `running` persisted on purpose: next launch
             # recovers it to `paused` and resumes safely.
@@ -992,6 +1184,9 @@ def run_gui_application(config: HaydarConfig) -> None:
     # production always constructs exactly one.
     app = QApplication.instance() or QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    from haydar.ui.theme import apply_system_contrast
+
+    apply_system_contrast(app)
     app.setFont(QFont("Inter", 10))
 
     from contextlib import ExitStack
@@ -1007,8 +1202,9 @@ def run_gui_application(config: HaydarConfig) -> None:
             import time
 
             if guard is not None:
-                for _ in range(20):
-                    if guard.try_notify_existing():
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    if guard.try_notify_existing(confirm=True):
                         return
                     time.sleep(0.05)
             raise
@@ -1020,11 +1216,15 @@ def run_gui_application(config: HaydarConfig) -> None:
         from haydar.config import CURRENT_SCHEMA_VERSION, ConfigFormatError
 
         config = HaydarConfig.load()
-        if config.schema_version != CURRENT_SCHEMA_VERSION:
+        if config.schema_version > CURRENT_SCHEMA_VERSION:
             raise ConfigFormatError("Incompatible index schema. Check the installed Haydar version.")
         controller = GuiApplicationController(app, config, instance_guard=guard)
         if is_probing():
             _run_startup_probe(app, controller)
+        else:
+            from haydar.search.generations import problem
+
+            controller.service.recovery_reason = problem(config)
         controller.start()
         app.exec()
         if controller.interrupted:

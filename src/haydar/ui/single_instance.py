@@ -10,7 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 _ACTIVATE_PAYLOAD = b"ACTIVATE\n"
@@ -33,7 +33,7 @@ class SingleInstanceGuard(QObject):
         self.server_name = server_name
         self._server: QLocalServer | None = None
 
-    def try_notify_existing(self, timeout_ms: int = 400) -> bool:
+    def try_notify_existing(self, timeout_ms: int = 400, *, confirm: bool = False) -> bool:
         """Send an activation ping if an instance is already listening."""
         socket = QLocalSocket(self)
         socket.connectToServer(self.server_name)
@@ -41,7 +41,15 @@ class SingleInstanceGuard(QObject):
             return False
         socket.write(_ACTIVATE_PAYLOAD)
         socket.flush()
-        socket.waitForBytesWritten(timeout_ms)
+        # Keep the pipe alive until the startup event loop accepts the ping.
+        if socket.bytesToWrite():
+            socket.waitForBytesWritten(timeout_ms)
+        if confirm:
+            if not socket.bytesAvailable():
+                socket.waitForReadyRead(timeout_ms)
+            if socket.readAll().data() != b"OK":
+                socket.abort()
+                return False
         socket.disconnectFromServer()
         return True
 
@@ -53,7 +61,8 @@ class SingleInstanceGuard(QObject):
         # Clean up any stale socket left behind after a hard crash.
         QLocalServer.removeServer(self.server_name)
         server = QLocalServer(self)
-        server.newConnection.connect(self._on_new_connection)
+        # A peer can connect during listen(), before the controller is wired.
+        server.newConnection.connect(self._on_new_connection, Qt.QueuedConnection)
         if not server.listen(self.server_name):
             # Another process may have won the race.
             if self.try_notify_existing():
@@ -73,12 +82,17 @@ class SingleInstanceGuard(QObject):
             socket = self._server.nextPendingConnection()
             if socket is None:
                 continue
-            socket.waitForReadyRead(200)
+            if not socket.bytesAvailable():
+                socket.waitForReadyRead(200)
             payload = socket.readAll().data()
+            if b"ACTIVATE" in payload:
+                self.activation_requested.emit()
+                socket.write(b"OK")
+                socket.flush()
+                if socket.bytesToWrite():
+                    socket.waitForBytesWritten(100)
             socket.disconnectFromServer()
             socket.deleteLater()
-            if b"ACTIVATE" in payload or not payload:
-                self.activation_requested.emit()
 
     def release(self) -> None:
         """Stop listening and remove the IPC endpoint cleanly."""

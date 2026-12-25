@@ -11,6 +11,7 @@ diagnosing failures in a packaged build where stdout/stderr may be discarded.
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from logging.handlers import RotatingFileHandler
 
@@ -19,9 +20,22 @@ from haydar.config import LOG_DIR
 _LOG_FILE = LOG_DIR / "haydar.log"
 _MAX_BYTES = 2 * 1024 * 1024  # 2 MB
 _BACKUP_COUNT = 3
-_FORMAT = "%(asctime)s [%(run_id)s] %(levelname)-8s %(name)s: %(message)s"
 
 _configured = False
+
+
+class DiagnosticFormatter(logging.Formatter):
+    """Do not interpolate paths, queries, third-party payloads or exception text."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        run = getattr(record, "run_id", "")
+        if not isinstance(run, str) or not re.fullmatch("[a-f0-9]{8,32}", run):
+            run = "--------"
+        source = "dependency"
+        if re.fullmatch(r"haydar(?:\.[a-zA-Z0-9_]+)*", record.name):
+            source = f"{record.name}:{record.lineno} {record.funcName}"
+        failure = record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] else ""
+        return f"{self.formatTime(record)} [{run}] {record.levelname} {source} {failure}".rstrip()
 
 
 class _RunIdFilter(logging.Filter):
@@ -52,7 +66,7 @@ def setup_logging(level: int = logging.INFO, console: bool = True) -> None:
     root = logging.getLogger()
     root.setLevel(level)
 
-    formatter = logging.Formatter(_FORMAT)
+    formatter = DiagnosticFormatter()
     run_id_filter = _RunIdFilter()
     root.addFilter(run_id_filter)
 

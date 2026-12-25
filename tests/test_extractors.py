@@ -30,6 +30,8 @@ def test_extract_image_defers_when_ocr_is_not_ready(monkeypatch, tmp_path):
 
 def test_extract_image_calls_pytesseract_when_ready(monkeypatch, tmp_path):
     image = tmp_path / "image.png"
+    from PIL import Image
+    Image.new("RGB", (20, 20)).save(image)
     ocr = MagicMock()
     ocr.image_to_string.return_value = "Recognized text"
     monkeypatch.setattr(
@@ -43,11 +45,13 @@ def test_extract_image_calls_pytesseract_when_ready(monkeypatch, tmp_path):
     assert outcome.disposition is Disposition.CONTENT
     assert outcome.text == "Recognized text"
     assert ocr.pytesseract.tesseract_cmd == "C:/Tesseract/tesseract.exe"
-    ocr.image_to_string.assert_called_once_with(str(image), lang="eng")
+    ocr.image_to_string.assert_called_once_with(str(image), lang="eng", timeout=12)
 
 
 def test_extract_image_marks_engine_version_on_ocr_success(monkeypatch, tmp_path):
     image = tmp_path / "image.png"
+    from PIL import Image
+    Image.new("RGB", (20, 20)).save(image)
     ocr = MagicMock()
     ocr.image_to_string.return_value = "Recognized text"
     monkeypatch.setattr(
@@ -63,6 +67,8 @@ def test_extract_image_marks_engine_version_on_ocr_success(monkeypatch, tmp_path
 
 def test_extract_image_empty_ocr_is_empty_but_engine_tagged(monkeypatch, tmp_path):
     image = tmp_path / "image.png"
+    from PIL import Image
+    Image.new("RGB", (20, 20)).save(image)
     ocr = MagicMock()
     ocr.image_to_string.return_value = "   \n  "
     monkeypatch.setattr(

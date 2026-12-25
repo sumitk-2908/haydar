@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QPoint, QSize, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QColor, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -152,7 +153,7 @@ def _key_event_to_pynput(event: QKeyEvent) -> str | None:
     elif Qt.Key_F1 <= key <= Qt.Key_F12:
         parts.append(f"<f{key - Qt.Key_F1 + 1}>")
     else:
-        ch = event.text().strip().lower()
+        ch = chr(key).lower() if 48 <= key <= 90 else event.text().strip().lower()
         if not ch or not ch.isalnum():
             return None
         parts.append(ch)
@@ -164,6 +165,10 @@ def _key_event_to_pynput(event: QKeyEvent) -> str | None:
 class SettingsWindow(QWidget):
     config_changed = Signal(HaydarConfig)
     save_requested = Signal(object)
+    repair_requested = Signal()
+    retry_requested = Signal()
+    log_requested = Signal()
+    clear_requested = Signal()
     managed_save = False
     _active_ocr_jobs: set[tuple[QThread, _OcrDetectionWorker]] = set()
 
@@ -258,9 +263,13 @@ class SettingsWindow(QWidget):
         self.advanced_tab = QWidget()
         self.whats_new_tab = QWidget()
 
-        self.tab_widget.addTab(self.folders_tab, "Folders")
-        self.tab_widget.addTab(self.search_tab, "Search")
-        self.tab_widget.addTab(self.appearance_tab, "Appearance")
+        for pane, title in ((self.folders_tab, "Folders"), (self.search_tab, "Search"),
+                            (self.appearance_tab, "Appearance")):
+            scroll = QScrollArea()
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(pane)
+            self.tab_widget.addTab(scroll, title)
         self.tab_widget.addTab(self.advanced_tab, "Advanced")
         self.tab_widget.addTab(self.whats_new_tab, "What's New")
         self.tab_widget.currentChanged.connect(self._sync_nav_buttons)
@@ -954,6 +963,30 @@ class SettingsWindow(QWidget):
             )
         )
 
+        self.updates_check = QCheckBox("Check GitHub for updates at startup (at most daily by default)")
+        self.updates_check.setChecked(bool(self.config.update_check_interval_hours))
+        inner.addWidget(self.updates_check)
+        self.health_label = QLabel("Index health")
+        self.health_label.setWordWrap(True)
+        self.health_label.setTextFormat(Qt.PlainText)
+        self.repair_button = QPushButton("Repair / Rebuild")
+        self.repair_button.setAccessibleName("Repair or rebuild the search index")
+        self.repair_button.clicked.connect(self.repair_requested.emit)
+        inner.addWidget(_make_group_card([
+            _make_setting_row("Index health", "Rebuild from saved folders and settings", self.repair_button)
+        ]))
+        self.health_label.setAccessibleName("Index health and last scan by folder")
+        self.health_label.setTextInteractionFlags(Qt.TextSelectableByKeyboard | Qt.TextSelectableByMouse)
+        inner.addWidget(self.health_label)
+        actions = QHBoxLayout()
+        for label, callback in (("Retry scan", self.retry_requested.emit),
+                                ("Open log", self.log_requested.emit),
+                                ("Clear index...", self._confirm_clear)):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            actions.addWidget(button)
+        inner.addLayout(actions)
+
         self.model_edit = QLineEdit(self.config.embedding_model)
         self.model_edit.setFixedWidth(180)
         self.model_edit.setStyleSheet(f"font-family: {ThemeMetrics.FONT_MONO}; font-size: 12px;")
@@ -968,7 +1001,7 @@ class SettingsWindow(QWidget):
         size_col = QVBoxLayout()
         size_col.setContentsMargins(0, 0, 0, 0)
         size_col.setSpacing(2)
-        size_lbl = QLabel("Size (words)")
+        size_lbl = QLabel("Size (tokens)")
         size_lbl.setTextFormat(Qt.PlainText)
         size_lbl.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 10.5px; background: transparent;")
         self.chunk_size_spin = QSpinBox()
@@ -978,15 +1011,15 @@ class SettingsWindow(QWidget):
         self.chunk_size_spin.setStyleSheet(f"font-family: {ThemeMetrics.FONT_MONO};")
         self.chunk_size_spin.setValue(self.config.chunk_size)
         self.chunk_size_spin.setAccessibleName("Chunk size")
-        self.chunk_size_spin.setAccessibleDescription("Number of words per indexed chunk")
-        self.chunk_size_spin.setToolTip("Number of words per indexed chunk")
+        self.chunk_size_spin.setAccessibleDescription("Number of tokens per indexed chunk")
+        self.chunk_size_spin.setToolTip("Number of tokens per indexed chunk")
         size_col.addWidget(size_lbl)
         size_col.addWidget(self.chunk_size_spin)
 
         overlap_col = QVBoxLayout()
         overlap_col.setContentsMargins(0, 0, 0, 0)
         overlap_col.setSpacing(2)
-        overlap_lbl = QLabel("Overlap (words)")
+        overlap_lbl = QLabel("Overlap (tokens)")
         overlap_lbl.setTextFormat(Qt.PlainText)
         overlap_lbl.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 10.5px; background: transparent;")
         self.chunk_overlap_spin = QSpinBox()
@@ -996,8 +1029,8 @@ class SettingsWindow(QWidget):
         self.chunk_overlap_spin.setStyleSheet(f"font-family: {ThemeMetrics.FONT_MONO};")
         self.chunk_overlap_spin.setValue(self.config.chunk_overlap)
         self.chunk_overlap_spin.setAccessibleName("Chunk overlap")
-        self.chunk_overlap_spin.setAccessibleDescription("Number of overlapping words between consecutive chunks")
-        self.chunk_overlap_spin.setToolTip("Shared words between consecutive chunks so split sentences stay searchable")
+        self.chunk_overlap_spin.setAccessibleDescription("Number of overlapping tokens between consecutive chunks")
+        self.chunk_overlap_spin.setToolTip("Shared tokens between consecutive chunks so split sentences stay searchable")
         overlap_col.addWidget(overlap_lbl)
         overlap_col.addWidget(self.chunk_overlap_spin)
 
@@ -1221,7 +1254,37 @@ class SettingsWindow(QWidget):
 
     # -- lifecycle / actions -----------------------------------------------
 
+    def _warning(self, message: str):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Haydar Settings")
+        dialog.setIcon(QMessageBox.Warning)
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(message)
+        dialog.exec()
+
+    def _confirm_clear(self):
+        from haydar.config import HAYDAR_DIR
+
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Clear index and quit Haydar?")
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(
+            f"Delete all index generations and extracted text under {HAYDAR_DIR}? "
+            "Haydar will quit. Settings, models, logs and original files stay in place. "
+            "Start indexing again next time you open Haydar."
+        )
+        dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        dialog.setDefaultButton(QMessageBox.Cancel)
+        if dialog.exec() == QMessageBox.Yes:
+            self.clear_requested.emit()
+
+    def refresh_health(self):
+        from haydar.search.indexing_status import health_details
+
+        self.health_label.setText(health_details(self.config))
+
     def show_settings(self, tab_index: int = 0) -> None:
+        self.refresh_health()
         self.tab_widget.setCurrentIndex(tab_index)
         self.show()
         self._entrance_anim = animate_window_fade_in(self, 1.0)
@@ -1246,6 +1309,7 @@ class SettingsWindow(QWidget):
         self._pending_folders = list(defaults.folders)
         self._populate_folders_list()
         self.default_mode_combo.setCurrentIndex(1 if defaults.default_search_mode == "keyword" else 0)
+        self.updates_check.setChecked(bool(defaults.update_check_interval_hours))
         self.hotkey_edit.setText(defaults.hotkey)
         self.hotkey_edit.setProperty("invalid", False)
         self.hotkey_edit.style().polish(self.hotkey_edit)
@@ -1269,7 +1333,7 @@ class SettingsWindow(QWidget):
                 for folder in self._pending_folders
             ])
         except ValueError as exc:
-            QMessageBox.warning(self, "Haydar Settings", str(exc))
+            self._warning(str(exc))
             return
 
         hotkey = self.hotkey_edit.text().strip()
@@ -1278,12 +1342,15 @@ class SettingsWindow(QWidget):
             self.hotkey_edit.style().unpolish(self.hotkey_edit)
             self.hotkey_edit.style().polish(self.hotkey_edit)
             self.hotkey_error_label.show()
+            self.hotkey_edit.setAccessibleDescription(self.hotkey_error_label.text())
             self.tab_widget.setCurrentIndex(1)
+            self.hotkey_edit.setFocus()
             return
         self.hotkey_edit.setProperty("invalid", False)
         self.hotkey_edit.style().unpolish(self.hotkey_edit)
         self.hotkey_edit.style().polish(self.hotkey_edit)
         self.hotkey_error_label.hide()
+        self.hotkey_edit.setAccessibleDescription("Keyboard shortcut to show or hide the search window")
 
         if self.chunk_overlap_spin.value() >= self.chunk_size_spin.value():
             self.overlap_error_label.show()
@@ -1303,6 +1370,9 @@ class SettingsWindow(QWidget):
         self._populate_folders_list()
         draft.default_search_mode = str(self.default_mode_combo.currentData() or "semantic")
         draft.hotkey = hotkey
+        draft.update_check_interval_hours = (
+            (self.config.update_check_interval_hours or 24.0) if self.updates_check.isChecked() else 0.0
+        )
         draft.watcher_debounce_seconds = self.debounce_spin.value()
         draft.results_limit = self.limit_spin.value()
         draft.window_opacity = self.opacity_slider.value()
@@ -1333,7 +1403,7 @@ class SettingsWindow(QWidget):
     def finish_save(self, error: str) -> None:
         self.setEnabled(True)
         if error:
-            QMessageBox.warning(self, "Haydar Settings", error)
+            self._warning(error)
             return
         self.config_changed.emit(self.config)
         self._toast.show_message("Settings saved", anchor=self)
@@ -1342,7 +1412,7 @@ class SettingsWindow(QWidget):
             QMessageBox.information(
                 self,
                 "Haydar Settings",
-                "These changes require a full reindex. Run haydar reindex to apply them.",
+                "Choose Advanced > Index health > Repair / Rebuild to apply these changes.",
             )
 
         self.hide()
@@ -1353,6 +1423,7 @@ class SettingsWindow(QWidget):
 
         cur_mode = getattr(self.config, "default_search_mode", "semantic")
         self.default_mode_combo.setCurrentIndex(1 if cur_mode == "keyword" else 0)
+        self.updates_check.setChecked(bool(self.config.update_check_interval_hours))
         self.hotkey_edit.setText(self.config.hotkey)
         self.hotkey_edit.setProperty("invalid", False)
         self.hotkey_edit.style().unpolish(self.hotkey_edit)

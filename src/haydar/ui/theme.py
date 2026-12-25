@@ -108,6 +108,34 @@ class ThemeColors:
     TEXT_WARNING_ALPHA = WARNING
 
 
+def apply_system_contrast(app) -> None:
+    """Use the selected Windows contrast palette before constructing any widgets."""
+    import ctypes
+    import sys
+
+    if sys.platform != "win32":
+        return
+
+    class HighContrast(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint), ("flags", ctypes.c_uint), ("scheme", ctypes.c_void_p)]
+
+    state = HighContrast()
+    state.size = ctypes.sizeof(state)
+    if not ctypes.windll.user32.SystemParametersInfoW(0x42, state.size, ctypes.byref(state), 0) or not state.flags & 1:
+        return
+    palette = app.palette()
+    background = palette.window().color().name()
+    foreground = palette.windowText().color().name()
+    for role in vars(ThemeColors):
+        if not role.isupper() or role in {"SHADOW_COLOR", "BG_TRANSPARENT", "MODAL_BACKDROP"}:
+            continue
+        if role == "PRIMARY_INK" or role.startswith("BG_") or "_SOFT" in role or role == "STAGE_BACKDROP":
+            setattr(ThemeColors, role, background)
+        else:
+            setattr(ThemeColors, role, foreground)
+    app.setStyleSheet("QWidget:focus { border: 2px solid palette(window-text); }")
+
+
 class ThemeMetrics:
     """4px spacing grid, nested radii, and exact design-lab metrics."""
 

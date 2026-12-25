@@ -1,0 +1,51 @@
+Software/queue.py|def retry_mail(): # queue rejected email for another delivery|how to resend failed messages|mail delivery retry routine
+Software/db.sql|SELECT zipcode, COUNT(*) FROM customers GROUP BY zipcode|tally buyers per postal area|SQL aggregating customer locations
+Software/run.log|Printer spooler blocked the label jobs. SPOOL_PAUSE_82|why are shipping labels stuck|print server backlog
+Science/moon.md|Lunar ice persists in shadowed craters at the south pole.|frozen water on the moon|cold polar lunar depressions
+Science/bee.rst|Orchard bees pollinate apple blossoms in spring.|insects helping fruit trees reproduce|apple flower pollinators
+Science/sea.csv|reef,coral bleaching follows prolonged ocean warming|why do reefs lose color|hot sea damages coral
+Finance/loan.txt|The bank charges compound interest on overdue mortgages.|home borrowing penalty|bank late loan charges
+Finance/plan.toml|budget = "Reduce factory electricity spending by one third"|saving on industrial power bills|manufacturing energy cost cuts
+Finance/refund.md|Refunds to debit cards arrive within nine working days.|when is my money returned|card reimbursement delay
+Legal/dog.md|Apartment tenants need written permission to keep dogs.|renting with a puppy|landlord approval for pets
+Legal/photo.txt|Photographers retain copyright when selling prints.|who owns the pictures after purchase|rights to sold photographs
+Medical/eye.txt|Cataract surgery replaces a cloudy lens with an implant.|operation to restore clear vision|artificial eye lens
+Medical/sleep.md|Night shift employees reported insomnia after rotating schedules.|workers unable to fall asleep|sleep problems from changing shifts
+Culinary/pan.md|Season cast iron skillets with a thin coating of oil.|how to treat an iron frying pan|oiling cookware
+Culinary/bread.txt|Rye sourdough ferments overnight in a cool kitchen.|slow risen bread recipe|keeping dough cold until morning
+Travel/boat.md|The island ferry transports bicycles for free on Sundays.|crossing by boat with a bike|weekend cycle fare
+Travel/ski.txt|Avalanche warnings closed the northern mountain ski trails.|snow slide danger on slopes|why did the ski resort shut
+History/wall.md|Medieval masons built stone defenses around the city.|ancient town fortifications|castle walls in the middle ages
+History/rail.txt|Steam locomotives displaced horse carriages on the trade route.|railroads replacing animal transport|early trains on merchant routes
+Homonyms/bank.txt|Willows stabilize the river bank during floods.|trees preventing shoreline erosion|water rising along the bank
+Homonyms/bat.md|The bat locates moths by echolocation at night.|flying mammal hunting insects|bat sonar in darkness
+Homonyms/sport.txt|The baseball bat cracked during a home run.|broken equipment on the diamond|damaged bat at the ballpark
+EdgeCases/late.md|The submarine crew rescued a stranded dolphin.|underwater vessel saves marine mammal|dolphin rescue mission
+EdgeCases/east.txt|Depot inspection report. Eastern warehouse stores frozen peas.|where are frozen peas stored|east depot vegetables
+EdgeCases/west.txt|Depot inspection report. Western warehouse stores copper wire.|where are copper cables stored|west depot metal inventory
+Multilingual/one.txt|La estación vende billetes de tren.|comprar pasajes de ferrocarril
+Multilingual/two.txt|Les enfants jouent dans le jardin.|jeux des enfants dehors
+Multilingual/three.txt|Der Bäcker verkauft frische Brötchen.|frisches Gebäck kaufen
+Multilingual/four.txt|図書館で本を借ります。|図書館の本
+Multilingual/five.txt|आज बारिश हो रही है।|बरसात का मौसम
+Images/sign.png|Festival parking behind museum|where do festival visitors park
+Images/note.png|Piano lessons every Tuesday|weekly piano classes
+Images/card.png|Library return box at entrance|dropping off borrowed books
+Images/board.png|Airport shuttle departs hourly|bus to airport
+Software/extra.js|const warn = "battery exhausted"
+Software/foo.yaml|fruit: pear
+Software/foo.html|<p>Concert hall balcony</p>
+Software/foo.ts|let tickets = 33
+Science/rock.json|{"material":"granite"}
+Finance/pay.csv|salary,bonus
+Finance/tax.txt|Income tax filing deadline
+Legal/contract.xml|<contract>union membership</contract>
+Legal/work.md|Statutory leave entitlement
+Legal/license.txt|Driver licensing conditions
+Medical/ear.txt|Hearing aids for seniors
+Culinary/soup.txt|Boil carrots in broth
+Homonyms/mouse.txt|Wireless mouse on desk
+Homonyms/rodent.txt|The mouse ate cheese
+EdgeCases/empty.txt|
+EdgeCases/blank.md|
+EdgeCases/omit.txt|ZEBRA_OMIT_91

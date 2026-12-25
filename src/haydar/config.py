@@ -85,7 +85,7 @@ CURRENT_SCHEMA_VERSION = 1
 # Config file format version, independent of the vector schema version. Bump it
 # only when the *shape* of config.json changes in a way that needs migration; a
 # chunking or embedding change bumps CURRENT_SCHEMA_VERSION instead.
-CONFIG_FORMAT_VERSION = 2
+CONFIG_FORMAT_VERSION = 3
 
 # Terminal states after which the file watcher may safely start. `complete` is
 # the normal path; `cancelled`/`failed` mean the crawl stopped but committed
@@ -313,8 +313,8 @@ class HaydarConfig:
     embedding_model: str = "all-MiniLM-L6-v2"
 
     # Chunk settings
-    chunk_size: int = 500  # words
-    chunk_overlap: int = 50
+    chunk_size: int = 224  # content tokens
+    chunk_overlap: int = 34
 
     # Batching settings for embedding
     embedding_batch_size: int = 256
@@ -617,6 +617,7 @@ class SettingsRevision:
     embedding_model: str
     chunk_size: int
     chunk_overlap: int
+    update_check_interval_hours: float
 
     @classmethod
     def capture(cls, config: HaydarConfig) -> SettingsRevision:
@@ -626,6 +627,7 @@ class SettingsRevision:
             config.default_search_mode, config.hotkey, config.watcher_debounce_seconds,
             config.results_limit, config.window_opacity, config.always_on_top,
             config.embedding_model, config.chunk_size, config.chunk_overlap,
+            config.update_check_interval_hours,
         )
 
     def apply_to(self, current: HaydarConfig) -> HaydarConfig:
@@ -697,6 +699,9 @@ def migrate_raw_config(raw: Mapping[str, Any]) -> dict[str, Any]:
                 "configuration, and index are unchanged."
             ),
         )
+    if format_version < 3 and (data.get("chunk_size"), data.get("chunk_overlap")) == (500, 50):
+        # Only migrate the old factory preset. Published generations keep their manifest settings.
+        data.update(chunk_size=224, chunk_overlap=34)
     data["config_format_version"] = CONFIG_FORMAT_VERSION
 
     # Existing data wins: only a genuinely absent key gets defaults.

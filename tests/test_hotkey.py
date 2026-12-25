@@ -1,35 +1,41 @@
-import logging
-import sys
-from unittest.mock import MagicMock, patch
+import ctypes
+from ctypes import wintypes
+from unittest.mock import Mock
 
-from haydar.ui.hotkey import HotkeyListener
+import pytest
+
+from haydar.ui.hotkey import HotkeyListener, windows_chord
 
 
-def test_hotkey_registration_failure(caplog):
-    listener = HotkeyListener("<ctrl>+<space>", lambda: None)
+def test_hotkey_registration_failure(qapp, monkeypatch):
+    monkeypatch.setattr("haydar.ui.hotkey.sys.platform", "win32")
+    user = Mock()
+    user.RegisterHotKey.return_value = 0
+    monkeypatch.setattr(ctypes, "windll", Mock(user32=user), raising=False)
+    listener = HotkeyListener("<ctrl>+<space>", Mock())
+    assert not listener.start()
+    user.RegisterHotKey.assert_called_once_with(None, listener._id, 0x4002, 32)
+    listener.stop()
+    user.UnregisterHotKey.assert_not_called()
 
-    # Inject a fake pynput so the import inside start() succeeds regardless of
-    # whether pynput is installed, then force thread creation to fail. This
-    # exercises the "registration failed but the GUI keeps running" path.
-    fake_pynput = MagicMock()
-    with (
-        patch.dict(sys.modules, {"pynput": fake_pynput, "pynput.keyboard": fake_pynput}),
-        patch("haydar.ui.hotkey.threading.Thread", side_effect=Exception("mocked permission error")),
-        caplog.at_level(logging.ERROR),
-    ):
-        listener.start()
 
-    assert "Failed to start hotkey listener: mocked permission error" in caplog.text
+def test_hotkey_dispatch(qapp, monkeypatch):
+    monkeypatch.setattr("haydar.ui.hotkey.sys.platform", "win32")
+    user = Mock()
+    monkeypatch.setattr(ctypes, "windll", Mock(user32=user), raising=False)
+    callback = Mock()
+    listener = HotkeyListener("<alt>+<shift>+k", callback)
+    assert listener.start()
+    try:
+        msg = wintypes.MSG(message=0x312, wParam=listener._id)
+        assert listener.nativeEventFilter(b"windows_dispatcher_MSG", ctypes.addressof(msg))
+        callback.assert_called_once_with()
+    finally:
+        listener.stop()
+    user.UnregisterHotKey.assert_called_once_with(None, listener._id)
 
-def test_hotkey_import_error(caplog):
-    import sys
-    listener = HotkeyListener("<ctrl>+<space>", lambda: None)
 
-    # If pynput is missing
-    with (
-        patch.dict(sys.modules, {"pynput": None, "pynput.keyboard": None}),
-        caplog.at_level(logging.WARNING),
-    ):
-        listener.start()
-
-    assert "pynput is not installed. Global hotkeys will not work." in caplog.text
+@pytest.mark.parametrize("value", ["<ctrl>+<missing>", "<ctrl>+<ctrl>+a", "q", "alt+shift"])
+def test_invalid_chord(value):
+    with pytest.raises(ValueError):
+        windows_chord(value)

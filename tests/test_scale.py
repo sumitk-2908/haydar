@@ -81,7 +81,7 @@ def test_deleted_file_invalidation_at_scale(tmp_haydar):
         mock_store.delete_by_filepaths.reset_mock()
         engine.index_all()
 
-        mock_store.delete_by_filepaths.assert_called_once()
-        args, _ = mock_store.delete_by_filepaths.call_args
-        called_paths = args[0]
+        pages = [call.args[0] for call in mock_store.delete_by_filepaths.call_args_list]
+        assert [len(page) for page in pages] == [256, 244]
+        called_paths = [path for page in pages for path in page]
         assert set(called_paths) == set(deleted_paths)

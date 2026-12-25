@@ -36,6 +36,7 @@ class Controller:
     interrupted = False
     def __init__(self, app, config, instance_guard):
         self.app = app
+        self.service = self
         instance_guard.activation_requested.connect(self.activated)
     def start(self):
         print("owner", flush=True)

@@ -22,6 +22,7 @@ import platform
 import shutil
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -68,7 +69,7 @@ def get_release_asset() -> str:
 
 def _download(url: str, dest: Path) -> None:
     req = urllib.request.Request(url, headers={"User-Agent": "haydar"})
-    with urllib.request.urlopen(req) as response, open(dest, "wb") as out_file:
+    with urllib.request.urlopen(req, timeout=30) as response, open(dest, "wb") as out_file:
         shutil.copyfileobj(response, out_file)
 
 
@@ -131,7 +132,7 @@ def _extract(archive_path: Path, dest_dir: Path, system: str) -> Path:
     return extracted
 
 
-def ensure_ripgrep(dest_dir: Path, cache_dir: Path | None = None) -> Path:
+def ensure_ripgrep(dest_dir: Path, cache_dir: Path | None = None, *, repair: bool = False) -> Path:
     """Ensure a verified ripgrep binary exists in ``dest_dir``; return its path.
 
     If the binary already exists it is returned immediately. Otherwise the
@@ -141,7 +142,7 @@ def ensure_ripgrep(dest_dir: Path, cache_dir: Path | None = None) -> Path:
     system = platform.system().lower()
     dest_dir = Path(dest_dir)
     target = dest_dir / _executable_name(system)
-    if target.exists():
+    if not repair and target.is_file() and target.stat().st_size:
         return target
 
     filename = get_release_asset()
@@ -151,10 +152,21 @@ def ensure_ripgrep(dest_dir: Path, cache_dir: Path | None = None) -> Path:
 
     url = f"{_BASE_URL}/{VERSION}/{filename}"
     try:
+        if archive_path.exists():
+            try:
+                verify_checksum(archive_path, filename)
+            except RipgrepError:
+                archive_path.unlink()
         if not archive_path.exists():
-            _download(url, archive_path)
-        verify_checksum(archive_path, filename)
-        return _extract(archive_path, dest_dir, system)
+            with tempfile.TemporaryDirectory(dir=cache_dir) as staging:
+                partial = Path(staging) / filename
+                _download(url, partial)
+                verify_checksum(partial, filename)
+                partial.replace(archive_path)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest_dir) as staging:
+            _extract(archive_path, Path(staging), system).replace(target)
+        return target
     except RipgrepError:
         raise
     except Exception as exc:  # network, IO, archive errors

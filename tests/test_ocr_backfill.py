@@ -333,7 +333,7 @@ def test_the_real_extractor_bypasses_its_cache_only_for_image_refresh(tmp_haydar
     assert extract(picture, file_hash=image_key).text == "cached text"
 
     with patch(
-        "haydar.indexer.extractors._extract_image",
+        "haydar.indexer.extractors.supervise",
         return_value=ExtractionOutcome(
             disposition=Disposition.CONTENT,
             content=ExtractedContent(text="fresh ocr", metadata={}),

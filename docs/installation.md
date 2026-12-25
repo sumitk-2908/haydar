@@ -55,6 +55,6 @@ Open **Haydar** and follow the [quick start](quick-start.md). Settings and index
 
 - **Installer** — remove Haydar from Windows **Installed apps**.
 - **Portable ZIP** — quit Haydar and remove the extracted application folder.
-- **PowerShell** — `.\uninstall.ps1` handles the default installation and removes the watcher's Startup entry. It preserves your profile by default. The `-RemoveData` switch deletes the default profile, including the index and settings. Back up anything you need first. If both switches are supplied, `-KeepData` takes precedence.
+- **PowerShell** — `.\uninstall.ps1` handles the default installation and removes the watcher's Startup entry. It preserves your profile by default. The `-RemoveData` switch uses the installed CLI to back up and delete the default profile. Review [what stays on disk](configuration.md#index-health-and-removal) before choosing it. If both switches are supplied, `-KeepData` takes precedence.
 
 For optional image search, see [Image text search](quick-start.md#image-text-search).

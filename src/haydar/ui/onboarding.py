@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import html
 import logging
 import os
 import threading
@@ -15,6 +16,7 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     Qt,
     QThread,
+    QTimer,
     QVariantAnimation,
     Signal,
     Slot,
@@ -37,10 +39,12 @@ from PySide6.QtWidgets import (
 )
 
 from haydar.config import (
+    HAYDAR_DIR,
     HaydarConfig,
     get_documents_folder,
     get_log_path,
     get_optional_default_folders,
+    validate_folder,
 )
 from haydar.lifecycle import IndexLifecycle
 from haydar.setup import (
@@ -181,6 +185,8 @@ class SetupWindow(QWidget):
 
     ready = Signal(object)
     cancelled = Signal()
+    repair_requested = Signal()
+    retry_requested = Signal(str)
     pause_requested = Signal()
     pause_exit_requested = Signal()
     resume_requested = Signal()
@@ -197,6 +203,8 @@ class SetupWindow(QWidget):
         self.config = config
         self._coordinator_factory = coordinator_factory
         self._drag_origin: QPoint | None = None
+        self._reviewing = False
+        self._failed_stage = "setup"
         self._mode = "setup"
         self._pause_target = "indexing"
         self._pause_requested_during_setup = False
@@ -218,7 +226,7 @@ class SetupWindow(QWidget):
         self.failure_message: str = ""
 
         self.setWindowTitle("Haydar setup")
-        self.setFixedWidth(720)
+        self.setFixedWidth(min(720, self.screen().availableGeometry().width()))
         self.setWindowFlags(
             Qt.Window | Qt.FramelessWindowHint | Qt.WindowContextHelpButtonHint
         )
@@ -246,7 +254,12 @@ class SetupWindow(QWidget):
         shadow.setColor(QColor(31, 27, 22, 34))
         shadow.setOffset(0, 8)
         self.card.setGraphicsEffect(shadow)
-        outer.addWidget(self.card)
+        self._viewport = QScrollArea()
+        self._viewport.setFrameShape(QFrame.NoFrame)
+        self._viewport.setWidgetResizable(True)
+        self._viewport.setStyleSheet("QScrollArea {background:transparent;}")
+        self._viewport.setWidget(self.card)
+        outer.addWidget(self._viewport)
 
         split = QHBoxLayout(self.card)
         split.setContentsMargins(0, 0, 0, 0)
@@ -330,6 +343,7 @@ class SetupWindow(QWidget):
         self.title_label = QLabel("Setting up Haydar")
         self.title_label.setObjectName("setupTitle")
         self.subtitle_label = QLabel("Preparing local search on your\u00a0PC")
+        self.subtitle_label.setTextFormat(Qt.PlainText)
         self.subtitle_label.setWordWrap(True)
         self.subtitle_label.setObjectName("setupSubtitle")
         head_text.addWidget(self.title_label)
@@ -501,6 +515,17 @@ class SetupWindow(QWidget):
         self.retry_button.clicked.connect(self._on_retry_clicked)
         self.retry_button.setVisible(False)
         actions.addWidget(self.retry_button)
+        self.start_button = QPushButton("Start indexing")
+        self.start_button.setObjectName("primaryButton")
+        self.start_button.setAccessibleName("Start indexing")
+        self.start_button.clicked.connect(self._accept_folders)
+        self.start_button.hide()
+        actions.addWidget(self.start_button)
+        self.repair_button = QPushButton("Repair / Rebuild")
+        self.repair_button.setObjectName("primaryButton")
+        self.repair_button.clicked.connect(self.repair_requested.emit)
+        self.repair_button.hide()
+        actions.addWidget(self.repair_button)
 
         self.resume_button = QPushButton("Resume Setup")
         self.resume_button.setObjectName("primaryButton")
@@ -688,8 +713,17 @@ class SetupWindow(QWidget):
             """
         )
 
+    def adjustSize(self):  # noqa: N802
+        area = self.screen().availableGeometry()
+        self.left_rail.setVisible(area.width() >= 720)
+        self.setFixedWidth(min(720, area.width()))
+        width = self.width() - 32
+        height = max(self.card.heightForWidth(width), self.card.sizeHint().height()) + 32
+        self.resize(self.width(), min(area.height(), height))
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self.adjustSize()
         self._entrance_anim = animate_window_fade_in(self, 1.0)
 
     # -- folder review -----------------------------------------------------
@@ -701,7 +735,7 @@ class SetupWindow(QWidget):
         docs = get_documents_folder()
         if docs is not None:
             norm = os.path.normcase(os.path.abspath(str(docs)))
-            checked = norm in configured or not configured
+            checked = norm in configured or (not configured and not self.config.folders_configured)
             entries.append(("Documents", docs, checked))
 
         for label, path in get_optional_default_folders():
@@ -732,7 +766,7 @@ class SetupWindow(QWidget):
         row.setSpacing(8)
         checkbox = MonoCheckBox(label)
         checkbox.setChecked(checked)
-        checkbox.setToolTip(path_str)
+        checkbox.setToolTip(html.escape(path_str))
         checkbox.setAccessibleName(f"Include {label} folder")
         checkbox.setAccessibleDescription(path_str)
         checkbox.setProperty("folderPath", path_str)
@@ -955,12 +989,65 @@ class SetupWindow(QWidget):
         self._start_folder_scans(only=[folder])
         self.adjustSize()
 
+    def review_folders(self):
+        self._mode = "review"
+        self._reviewing = True
+        self.spinner.stop()
+        self.title_label.setText("Choose folders to search")
+        self.subtitle_label.setText("Review your selection before indexing")
+        self.status_label.setText(
+            f"Haydar downloads a search model (about 80 MB) and stores private data in {HAYDAR_DIR}. "
+            "Large or network folders can take longer. Cloud files may download."
+        )
+        self.progress_bar.hide()
+        self.pause_button.hide()
+        self.start_button.show()
+        self.folders_panel.setEnabled(True)
+        self.folders_toggle_btn.setEnabled(True)
+        if self.folders_panel.isHidden():
+            self._toggle_folders_panel()
+
+    def _accept_folders(self):
+        if not self._reviewing:
+            return
+        try:
+            selected = [validate_folder(folder) for folder in self.selected_folders()]
+            if not selected:
+                raise ValueError("Choose at least one folder. Use Add folder to locate your files.")
+            IndexLifecycle(self.config).mark_folders_configured(selected)
+        except Exception as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._reviewing = False
+        self.start_button.hide()
+        self.progress_bar.show()
+        self._lock_selection()
+        if self.config.search_ready:
+            self.ready.emit(self.config)
+        else:
+            self._start_setup_worker()
+
+    def _lock_selection(self):
+        self.folders_panel.setEnabled(False)
+        self.folders_toggle_btn.setEnabled(False)
+
+    def show_recovery(self, reason):
+        self._lock_selection()
+        self._on_failed(reason)
+        self.title_label.setText("Repair the search index")
+        self.subtitle_label.setText("A new index will be verified before it replaces the current one.")
+        self.retry_button.hide()
+        self.repair_button.show()
+
     def _persist_folder_selection(self) -> None:
+        if self._reviewing:
+            return
         selected = self.selected_folders()
         try:
             IndexLifecycle(self.config).mark_folders_configured(selected)
-        except Exception:
-            self.config.folders = list(selected)
+        except Exception as exc:
+            self.status_label.setText(str(exc))
+            return
         self.folders_changed.emit(selected)
 
     # -- step rendering ----------------------------------------------------
@@ -995,6 +1082,7 @@ class SetupWindow(QWidget):
     # -- setup worker ------------------------------------------------------
 
     def _start_setup_worker(self) -> None:
+        self._lock_selection()
         self._mode = "setup"
         self._pause_requested_during_setup = False
         self._exit_requested_during_setup = False
@@ -1065,9 +1153,16 @@ class SetupWindow(QWidget):
 
     @Slot(object)
     def _on_ready(self, config: HaydarConfig) -> None:
+        if self._exit_requested_during_setup:
+            self.close()
+            return
         self._verified_store = self.worker.last_store if self.worker is not None else None
         self._set_step(STEP_PREP, "done")
         self._set_step(STEP_MODEL, "done")
+        if self._pause_requested_during_setup:
+            self._pause_requested_during_setup = False
+            self.show_resumable_pause("Setup is ready. Resume to begin indexing.")
+            return
         self.ready.emit(config)
 
     @property
@@ -1078,7 +1173,6 @@ class SetupWindow(QWidget):
     def _on_setup_paused(self, message: str) -> None:
         if self._exit_requested_during_setup:
             self._exit_requested_during_setup = False
-            self.cancelled.emit()
             self.close()
             return
         self._pause_requested_during_setup = False
@@ -1093,10 +1187,12 @@ class SetupWindow(QWidget):
     def _on_failed(self, message: str) -> None:
         if self._exit_requested_during_setup:
             self._exit_requested_during_setup = False
-            self.cancelled.emit()
             self.close()
             return
+        if self._mode != "error":
+            self._failed_stage = self._mode
         self._mode = "error"
+        self.repair_button.setVisible(self._failed_stage in ("warmup", "indexing"))
         self._pause_requested_during_setup = False
         self.failure_message = message
         self.spinner.set_state("error")
@@ -1104,7 +1200,10 @@ class SetupWindow(QWidget):
         self.progress_bar.set_state("error")
         self.progress_container.setVisible(False)
         self.error_callout.setVisible(True)
+        from PySide6.QtGui import QAccessible, QAccessibleEvent
+
         self._error_detail_label.setText(message)
+        QAccessible.updateAccessibility(QAccessibleEvent(self._error_detail_label, QAccessible.Event.Alert))
         self.status_label.setText(message)
         self.status_label.setStyleSheet(f"color: {ThemeColors.ERROR}; font-size: 12px;")
         self.title_label.setText("Setup ran into an issue")
@@ -1126,6 +1225,8 @@ class SetupWindow(QWidget):
     # -- Phase 2 hooks: indexing, warm-up, resumable pause -----------------
 
     def begin_indexing_stage(self, *, resumed: bool = False) -> None:
+        self._lock_selection()
+        self.repair_button.hide()
         self._mode = "indexing"
         self._pause_target = "indexing"
         self._eta_samples.clear()
@@ -1194,6 +1295,8 @@ class SetupWindow(QWidget):
         self.status_label.setText(f"Indexed {done:,} of {total:,} files ({pct}%){eta_text}")
 
     def begin_warmup_stage(self) -> None:
+        self.repair_button.hide()
+        self.retry_button.hide()
         self._mode = "warmup"
         self.progress_container.setVisible(True)
         self.error_callout.setVisible(False)
@@ -1207,8 +1310,8 @@ class SetupWindow(QWidget):
         self.title_label.setText("Almost ready")
         self.subtitle_label.setText("Warming up the search engine")
         self.status_label.setText("Loading search index into memory…")
-        self.pause_button.setEnabled(False)
-        self.cancel_button.setEnabled(False)
+        self.pause_button.hide()
+        self.cancel_button.setEnabled(True)
 
     def show_resumable_pause(
         self,
@@ -1218,6 +1321,7 @@ class SetupWindow(QWidget):
         step_index: int = STEP_INDEX,
         preserve_progress: bool = False,
     ) -> None:
+        self._lock_selection()
         self._mode = "paused"
         self._pause_target = target
         self.progress_container.setVisible(True)
@@ -1254,7 +1358,11 @@ class SetupWindow(QWidget):
 
     @Slot()
     def _on_retry_clicked(self) -> None:
+        if self._failed_stage in ("indexing", "warmup"):
+            self.retry_requested.emit(self._failed_stage)
+            return
         if self.setup_thread is not None and self.setup_thread.isRunning():
+            QTimer.singleShot(50, self, self._on_retry_clicked)
             return
         self._start_setup_worker()
 
@@ -1263,7 +1371,8 @@ class SetupWindow(QWidget):
         self.resume_button.setVisible(False)
         if self._pause_target == "setup":
             if self.setup_thread is not None and self.setup_thread.isRunning():
-                self.setup_thread.wait(3000)
+                QTimer.singleShot(50, self, self._on_resume_clicked)
+                return
             self._start_setup_worker()
             return
         self.resume_requested.emit()
@@ -1315,7 +1424,7 @@ class SetupWindow(QWidget):
 
     @Slot()
     def _cancel(self) -> None:
-        if self._mode in ("error", "paused"):
+        if self._mode in ("error", "paused", "review", "warmup"):
             self.close()
             return
         if self._mode in ("setup", "indexing") and not self._confirm_exit():
@@ -1333,7 +1442,6 @@ class SetupWindow(QWidget):
         if self.worker is not None:
             self.worker.cancel()
         else:
-            self.cancelled.emit()
             self.close()
 
     @Slot()
@@ -1364,18 +1472,23 @@ class SetupWindow(QWidget):
         self._drag_origin = None
         super().mouseReleaseEvent(event)
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def stop_workers(self):
         self.spinner.stop()
+        threads = []
         for thread, worker in self._scan_threads:
-            worker.cancel()
             if thread.isRunning():
-                thread.quit()
-                thread.wait(2000)
-        self._scan_threads.clear()
-
-        if self.setup_thread is not None and self.setup_thread.isRunning():
-            if self.worker is not None:
+                worker.cancel()
+                threads.append(thread)
+        if self.setup_thread and self.setup_thread.isRunning():
+            if self.worker:
                 self.worker.cancel()
-            self.setup_thread.quit()
-            self.setup_thread.wait(3000)
+            threads.append(self.setup_thread)
+        for thread in threads:
+            thread.quit()
+        return not any(thread.isRunning() for thread in threads)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._exit_requested_during_setup = True
+        self.stop_workers()
+        self.cancelled.emit()
         super().closeEvent(event)

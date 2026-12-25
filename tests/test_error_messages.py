@@ -52,6 +52,7 @@ def test_vector_store_database_corruption_error(tmp_path):
     (snapshot / "config.json").write_text("{}")
     with (
         pytest.raises(VectorStoreError) as exc_info,
+        patch("haydar.search.store.local_snapshot", return_value=snapshot),
         patch("chromadb.PersistentClient", side_effect=Exception("mock corruption")),
         patch("haydar.search.store.MODELS_DIR", tmp_path),
     ):
@@ -71,6 +72,7 @@ def test_vector_store_embedding_model_error(tmp_path):
     (snapshot / "config.json").write_text("{}")
     with (
         pytest.raises(VectorStoreError) as exc_info,
+        patch("haydar.search.store.local_snapshot", return_value=snapshot),
         patch("chromadb.PersistentClient"),
         patch(
             "haydar.search.store.SentenceTransformerEmbeddingFunction",
@@ -94,6 +96,7 @@ def test_vector_store_collection_init_error(tmp_path):
         mock_client = MagicMock()
         mock_client.get_or_create_collection.side_effect = Exception("mock collection fail")
         with (
+            patch("haydar.search.store.local_snapshot", return_value=snapshot),
             patch("chromadb.PersistentClient", return_value=mock_client),
             patch("haydar.search.store.SentenceTransformerEmbeddingFunction"),
             patch("haydar.search.store.MODELS_DIR", tmp_path),

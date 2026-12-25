@@ -91,6 +91,13 @@ def test_tray_menu_updates_and_cleans_up_on_shutdown(qtbot, tmp_haydar):
         )
         ctrl.start()
         fake_tray.show.assert_called_once()
+        assert ctrl._tray_open_action.text() == "Open Haydar"
+        ctrl._tray_open_action.trigger()
+        search_window.raise_.assert_called_once()
+        search_window._hotkey_listener = MagicMock(hotkey="<alt>+<shift>+j")
+        ctrl._sync_hotkey_hint()
+        assert ctrl._tray_open_action.text() == "Open Haydar\tAlt+Shift+J"
+        assert ctrl._tray_mode_action.text().endswith("Ctrl+Tab")
 
         ctrl._on_snapshot(
             IndexSnapshot(phase=JobPhase.EXTRACTING, outcome=None, discovered=5)

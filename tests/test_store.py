@@ -1,9 +1,16 @@
+import hashlib
 from unittest.mock import MagicMock
 
 import pytest
 
 from haydar.config import HaydarConfig
+from haydar.models import REVISION
 from haydar.search.store import VectorStore, VectorStoreError, _model_cache_name
+
+
+@pytest.fixture(autouse=True)
+def model_files(monkeypatch):
+    monkeypatch.setattr("haydar.models.SHA256", {"config.json": hashlib.sha256(b"{}").hexdigest()})
 
 
 def _cache_model(tmp_haydar, config: HaydarConfig) -> None:
@@ -12,7 +19,7 @@ def _cache_model(tmp_haydar, config: HaydarConfig) -> None:
         / "models"
         / _model_cache_name(config.embedding_model)
         / "snapshots"
-        / "test-revision"
+        / REVISION
     )
     snapshot.mkdir(parents=True, exist_ok=True)
     (snapshot / "config.json").write_text("{}", encoding="utf-8")
@@ -48,7 +55,7 @@ def test_add_documents_empty_list_is_noop(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     store.add_documents([], [], [])
@@ -62,7 +69,7 @@ def test_delete_by_filepaths_empty_list_is_noop(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     store.delete_by_filepaths([])
@@ -78,7 +85,7 @@ def test_get_stats_empty_collection(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     stats = store.get_stats()
@@ -93,9 +100,10 @@ def test_delete_by_filepath(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
+    store.client.get_max_batch_size.return_value = 1000
     store.delete_by_filepath("test.txt")
     mock_collection.delete.assert_called_once_with(ids=["1", "2"])
 
@@ -113,7 +121,7 @@ def test_query(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     res = store.query("test")
@@ -127,7 +135,7 @@ def test_clear(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=mock_client))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     store.clear()
@@ -143,7 +151,7 @@ def test_get_all_file_paths(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     assert store.get_all_file_paths() == {"a.txt", "b.txt"}
@@ -157,7 +165,7 @@ def test_get_file_hash(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     assert store.get_file_hash("test") == "hash123"
@@ -184,7 +192,7 @@ def test_collection_creation_error(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=mock_client))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         with pytest.raises(VectorStoreError) as exc:
             VectorStore(config, allow_download=False)
         assert "currently in use" in str(exc.value)
@@ -199,9 +207,10 @@ def test_delete_by_filepaths_happy_path(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
+    store.client.get_max_batch_size.return_value = 1000
     store.delete_by_filepaths(["test.txt", "test2.txt"])
     mock_collection.delete.assert_called_once_with(ids=["1", "2"])
 
@@ -219,7 +228,7 @@ def test_query_with_filter(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     res = store.query_with_filter("test", where_document={"$contains": "foo"})
@@ -234,7 +243,7 @@ def test_query_empty_results(tmp_haydar, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr("chromadb.PersistentClient", MagicMock(return_value=MagicMock(get_or_create_collection=MagicMock(return_value=mock_collection))))
-        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock())
+        m.setattr("haydar.search.store.SentenceTransformerEmbeddingFunction", MagicMock(return_value=MagicMock(_model=None)))
         store = VectorStore(config, allow_download=False)
 
     assert store.query("test") == []

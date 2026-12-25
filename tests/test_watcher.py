@@ -610,3 +610,156 @@ def test_the_watcher_restarts_against_the_new_folder_snapshot(tmp_haydar):
     assert len(watchers) == 2
     assert watchers[0].folders == (r"C:\Docs",)
     assert watchers[1].folders == (r"C:\Other",)
+
+
+def test_locked_hash_is_retried_then_succeeds(tmp_path, config, clock, monkeypatch):
+    from haydar.indexer.engine import IndexingEngine
+
+    config.folders = [str(tmp_path)]
+    doc = tmp_path / "retry.txt"
+    doc.write_text("eventual content")
+    with IndexingEngine(config, store=MagicMock()) as engine:
+        queue = _queue(clock)
+        writer = SerializedWriter(engine, queue)
+        original = engine._compute_hash
+        monkeypatch.setattr(engine, "_compute_hash", MagicMock(side_effect=PermissionError()))
+        queue.submit(WriteKind.INDEX, doc)
+        writer.process_once()
+        assert writer.failed == 1 and writer.processed == 0 and len(queue) == 1
+        monkeypatch.setattr(engine, "_compute_hash", original)
+        clock.advance(2)
+        writer.process_once()
+        assert writer.processed == 1
+        assert engine.cache.get(str(doc))["chunk_count"] == 1
+
+
+def test_busy_catch_up_coalesces_one_followup(config):
+    from haydar.indexer.engine import IndexSnapshot, JobOutcome
+
+    started = threading.Event()
+    resume = threading.Event()
+    finished = threading.Event()
+    calls = []
+
+    def run(**kwargs):
+        calls.append(kwargs["authoritative"])
+        started.set()
+        assert resume.wait(5)
+        return IndexSnapshot(outcome=JobOutcome.COMPLETE)
+
+    engine = MagicMock()
+    engine.run_job.side_effect = run
+    jobs = IndexJobCoordinator(config, engine_factory=lambda cfg: engine)
+    jobs.subscribe(lambda s: finished.set() if len(calls) == 2 and not jobs.is_running else None)
+    jobs.catch_up()
+    assert started.wait(5)
+    for _ in range(10):
+        jobs.catch_up()
+    resume.set()
+    assert finished.wait(5)
+    assert calls == [True, True]
+
+
+def test_real_watcher_replace_rename_delete_and_overflow(tmp_path, config):
+    import time
+
+    from haydar.indexer.engine import IndexingEngine
+
+    def eventually(predicate):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        assert predicate()
+
+    folder = tmp_path / "watched"
+    folder.mkdir()
+    config.folders = [str(folder)]
+    config.initial_index_state = "complete"
+    store = MagicMock()
+    engine = IndexingEngine(config, store=store)
+    scans = threading.Event()
+    watcher = FileWatcher(config, engine=engine)
+    watcher.set_overflow_callback(scans.set)
+    watcher.start(blocking=False)
+    try:
+        doc = folder / "created.txt"
+        doc.write_text("created")
+        eventually(lambda: engine.cache.get(str(doc)))
+        replacement = tmp_path / "temp.txt"
+        replacement.write_text("replaced body")
+        replacement.replace(doc)
+        eventually(lambda: store.add_documents.call_args.kwargs["documents"] == ["replaced body"])
+        renamed = doc.rename(folder / "renamed.txt")
+        eventually(lambda: not engine.cache.get(str(doc)) and engine.cache.get(str(renamed)))
+        renamed.unlink()
+        eventually(lambda: not engine.cache.get(str(renamed)))
+        # Keep the consumer debounced so the real observer crosses capacity.
+        from haydar.indexer.engine import JobKind, JobOutcome
+
+        watcher.queue.debounce_seconds = 120
+        scans.clear()
+        for i in range(2100):
+            (folder / f"{i}.txt").write_text(f"file number {i}")
+        eventually(lambda: watcher.queue.dropped > 0)
+        assert scans.wait(5)
+        result = engine.run_job(kind=JobKind.INCREMENTAL, authoritative=True)
+        assert result.outcome is JobOutcome.COMPLETE
+        expected = {str(p): p.read_text() for p in folder.glob("*.txt")}
+        assert engine.cache.get_all_filepaths() == set(expected)
+        actual = {
+            meta["file_path"]: text
+            for call in store.add_documents.call_args_list
+            for meta, text in zip(call.kwargs["metadatas"], call.kwargs["documents"], strict=True)
+            if meta["file_path"] in expected
+        }
+        assert actual == expected
+    finally:
+        watcher.stop()
+
+
+def test_real_observer_attaches_when_root_returns(tmp_path, config, monkeypatch):
+    folder = tmp_path / "offline"
+    config.folders = [str(folder)]
+    scan = threading.Event()
+    indexed = threading.Event()
+    engine = MagicMock()
+    engine.index_file.side_effect = lambda *a, **kw: indexed.set() or True
+    watcher = FileWatcher(config, engine=engine)
+    watcher.set_overflow_callback(scan.set)
+    watcher.start(blocking=False)
+    try:
+        assert not watcher.folders
+        folder.mkdir()
+        assert scan.wait(6)
+        (folder / "returned.txt").write_text("online again")
+        assert indexed.wait(6)
+        # A wall-clock gap simulates wake from sleep even when roots look unchanged.
+        import time
+        from types import SimpleNamespace
+
+        previous = watcher._observer
+        scan.clear()
+        monkeypatch.setattr("haydar.indexer.watcher.time",
+                            SimpleNamespace(time=lambda: time.time() + 90))
+        assert scan.wait(6)
+        assert watcher._observer is not previous
+        assert not previous.is_alive()
+    finally:
+        watcher.stop()
+
+
+def test_cleanup_failure_publishes_one_failed_terminal(config):
+    from haydar.indexer.engine import IndexSnapshot, JobOutcome
+
+    engine = MagicMock()
+    engine.run_job.return_value = IndexSnapshot(outcome=JobOutcome.COMPLETE)
+    engine.close.side_effect = OSError("cleanup failed")
+    jobs = IndexJobCoordinator(config, engine_factory=lambda cfg: engine)
+    published = []
+    jobs.subscribe(lambda snapshot: published.append((snapshot.outcome, jobs.is_running)))
+    jobs.start_initial()
+    assert jobs.wait_for_terminal(5)
+    assert published == [(JobOutcome.FAILED, False)]
+    assert config.initial_index_state == "failed"

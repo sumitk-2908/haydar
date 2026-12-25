@@ -8,7 +8,7 @@ _TEXT_LIMIT = 128 * 1024
 _DOCUMENT_LIMIT = 20 * 1024 * 1024
 
 
-def load_text_preview(path: Path) -> tuple[str, str]:
+def load_text_preview(path: Path, cancel=None) -> tuple[str, str]:
     """Return a display status and plain text, leaving file errors to the caller.
 
     Limit raw text by bytes and extracted PDF/DOCX text by characters.
@@ -18,8 +18,13 @@ def load_text_preview(path: Path) -> tuple[str, str]:
         if path.stat().st_size > _DOCUMENT_LIMIT:
             return "Document exceeds the 20 MB preview limit.", ""
         from haydar.indexer.extractors import extract_text
+        from haydar.indexer.supervisor import cancelled
 
-        content = extract_text(path)
+        token = cancelled.set(cancel.is_set if cancel else lambda: False)
+        try:
+            content = extract_text(path)
+        finally:
+            cancelled.reset(token)
         if not content or not content.text.strip():
             return "No readable text in this document.", ""
         text = content.text
@@ -41,3 +46,32 @@ def load_text_preview(path: Path) -> tuple[str, str]:
         if not text.strip():
             return "This file contains no visible text.", ""
     return ("Partial text preview" if truncated else "Text preview"), text[:_TEXT_LIMIT]
+
+
+def _thumbnail(path):
+    from io import BytesIO
+
+    from PIL import Image, ImageOps
+
+    from haydar.indexer.extractors import MAX_PIXELS
+
+    with Image.open(path) as image:
+        if image.width * image.height > MAX_PIXELS:
+            raise ValueError("Image exceeds preview budget")
+        thumb = ImageOps.exif_transpose(image)
+        thumb.thumbnail((600, 350))
+        buffer = BytesIO()
+        thumb.convert("RGBA").save(buffer, format="PNG")
+        return buffer.getvalue()
+
+
+def image_thumbnail(path: Path, cancel=None) -> bytes:
+    from haydar.indexer.supervisor import cancelled, supervise
+
+    if path.stat().st_size > _DOCUMENT_LIMIT:
+        raise ValueError("Image exceeds preview budget")
+    token = cancelled.set(cancel.is_set if cancel else lambda: False)
+    try:
+        return supervise(_thumbnail, path, timeout=8)
+    finally:
+        cancelled.reset(token)

@@ -56,11 +56,11 @@ python scripts/bench_index.py --store mocked --files 10 --repeat 1
 
 For a larger comparison, vary the batch target across 64, 128 and 256.
 The engine caps its ramp at 256, so higher values do not test a higher
-steady-state target. A single large file may exceed that target.
+steady-state target. Larger files use multiple requests under one journal entry.
 
-Run the publishable end-to-end matrix against a read-only corpus. The data
-directory must be dedicated to benchmarking; each repeat clears its database and
-file cache but retains the downloaded model:
+Run the backend benchmark against a read-only corpus. Use a dedicated data
+directory. Each repeat uses a fresh child directory and can copy a preloaded
+model cache from the supplied directory.
 
 ```powershell
 python scripts/bench_index.py --store real `
@@ -78,10 +78,53 @@ configuration, methodology, and every raw run. Publish medians from the raw runs
 retain the JSON as release evidence.
 
 !!! warning "Isolated data directory"
-    Never point `--data-dir` at a normal `~/.haydar` directory. Both modes clear
-    the benchmark directory's `db` and `cache` children between repeats. The
+    Both modes clean up only their own temporary directories. The
     script rejects a data directory that contains, or is contained by, the
     corpus. A user-provided corpus is never modified or deleted.
+
+## Frozen retrieval comparison
+
+The [synthetic answer key](https://github.com/sumitk-2908/haydar/blob/master/scripts/relevance.psv) contains one row per file. The columns are the relative name, passage and zero or more meaning queries, separated by pipes. Only document content goes into the temporary corpus. The runner adds surrounding text to the late passage and renders four signs for OCR. It uses a separate profile, the local MiniLM snapshot, the development ripgrep binary, Arial and installed English Tesseract. Run from the repository root with Pillow and the OCR dependencies installed.
+
+```powershell
+python scripts/bench_relevance.py --tokens 160 --compare docs/benchmarks/beta.json --output results/160.json
+python scripts/bench_relevance.py --tokens 224 --compare docs/benchmarks/beta.json --output results/224.json
+```
+
+For a baseline, omit `--tokens` and set `PYTHONPATH` to that checkout's `src` directory before invoking the same runner. The recorded release used tag v0.8.0 (381ecc0). The beta used the pre-H working tree based on 8ff0624 with phases A through G. The runner rejects comparisons across different answer keys or model revisions.
+
+| Report | English Hit@1 | Hit@5 | MRR@5 | Wrong top folder | Missed English passages |
+|---|---:|---:|---:|---:|---:|
+| [Release](benchmarks/release.json) | 94% | 96% | 0.95 | 3 | 2 |
+| [Beta](benchmarks/beta.json) | 94% | 96% | 0.95 | 3 | 2 |
+| [160 tokens](benchmarks/tokens160.json) | 96% | 100% | 0.98 | 2 | 0 |
+| [224 tokens](benchmarks/tokens224.json) | 96% | 100% | 0.98 | 2 | 0 |
+
+Rank is the first matching file in the top five. A miss contributes zero reciprocal rank. The reports identify queries by zero-based order and list every worsened rank. The 50 English queries are two per target file. Both token settings recovered queries 44 and 45 without a loss. The 224-token preset used 57 chunks compared with 61 at 160 tokens. All five multilingual queries ranked first on this small set. OCR ranked three of four first and missed query 57 in every run. The release also returned the excluded keyword in case 3. Both token runs passed the scope, keyword and stored-passage checks.
+
+The six unrelated semantic queries returned top similarities up to 0.406. The provisional weak-match label starts below 0.42 and keeps the results visible. Retest on a larger independent set before treating this as a reliable cutoff.
+
+## Desktop measurements
+
+Use a dedicated Windows desktop with 16 GB RAM, a local SSD, the model already cached and `psutil` installed. Keep other workloads and power settings stable. The benchmark opens and hides a real search window, so leave the desktop idle. Each run starts separate indexing and GUI interpreters under a new temporary profile with network model access disabled. The deterministic 1k and 5k subsets are prefixes of the 10k mix of text, Markdown, CSV, Python and JSON files. These short documents do not represent large PDF or OCR workloads.
+
+```powershell
+python scripts/bench_desktop.py --output results/matrix
+python scripts/bench_desktop.py --sizes 10000 --repeat 1 --hours 8 --output results/soak
+```
+
+The default matrix runs each size three times. It requires a completed index and matching file counts. Cold focus starts at process launch. Native Windows focus latency starts at the hotkey listener callback and excludes OS key delivery. The Qt probe times the final key through the first result row paint, including debounce. It measures 100 warm queries, 100 previews and 100 queries during repeated forced indexing. Pause starts after the concurrent queries. Quit includes interpreter exit. The soak edits one file each minute and verifies the watcher's stored hash. Offscreen runs omit native activation and only exercise the Qt pipeline.
+
+### Offscreen smoke measurements
+
+Both runs used the same 1,000 files, local MiniLM and persistent Chroma on Windows 11. Each condition includes 100 samples. The working tree included uncommitted changes on top of 8ff0624. Other tests ran during the first measurement. Workloads differed, so these runs cannot isolate the effect of the code change.
+
+| Run | Warm p95 | During indexing p95 | Preview p95 | Quit |
+|---|---:|---:|---:|---:|
+| [Before limiting inference slices](benchmarks/offscreen-before.json) | 357 ms | 2,173 ms | 107 ms | 2.27 s |
+| [16 chunks per inference call](benchmarks/offscreen-after.json) | 291 ms | 586 ms | 103 ms | 2.12 s |
+
+The second run took 16.52 seconds to index, committed the first batch at 8.72 seconds and peaked at 678 MiB RSS during indexing. The first semantic query after a fresh GUI launch took 7.80 seconds. The 10k native focus and latency targets, repeatability, and eight-hour memory and disk growth remain unverified. Keep the release budgets provisional.
 
 ## Indexing results
 

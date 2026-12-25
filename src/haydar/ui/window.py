@@ -23,7 +23,12 @@ from PySide6.QtWidgets import (
 
 import haydar
 from haydar.config import HaydarConfig, get_log_path
-from haydar.search.hybrid import HybridSearch, SearchEvent, SearchResult
+from haydar.search.hybrid import (
+    WEAK_MATCH_THRESHOLD,
+    HybridSearch,
+    SearchEvent,
+    SearchResult,
+)
 from haydar.search.indexing_status import get_index_summary
 from haydar.search.staleness import estimate_unindexed_count
 from haydar.ui.components import KeycapBadge, StatusDot
@@ -151,6 +156,7 @@ class SearchWindow(QWidget):
         self.toggle_requested.connect(self.toggle)
         self._always_on_top = config.always_on_top
         self._hotkey_listener = None
+        self._pending_hotkey = None
         self._settings_window = None
         self._whatsnew_banner: QWidget | None = None
         self._staleness_thread: QThread | None = None
@@ -183,12 +189,7 @@ class SearchWindow(QWidget):
         self.search_thread = None
         self.search_worker = None
         if self.search_engine is not None:
-            self.search_thread = QThread()
-            self.search_worker = SearchWorker(self.search_engine)
-            self.search_worker.moveToThread(self.search_thread)
-            self.search_requested.connect(self.search_worker.do_search)
-            self.search_worker.event_ready.connect(self._on_search_event)
-            self.search_thread.start()
+            self._start_search_worker()
 
         self.setup_ui()
         self._start_staleness_check()
@@ -923,6 +924,8 @@ class SearchWindow(QWidget):
             self.skipped_label.hide()
             self._footer_dot.set_color(ThemeColors.POSITIVE)
             self.status_label.setText("Ready")
+            if self._settings_window is not None and self._hotkey_listener is None:
+                self._activation_error("Shortcut unavailable. Open Haydar from the tray or change Settings.")
             screen = self._target_screen()
             self._set_content_height(self.BASE_EMPTY_HEIGHT, screen)
 
@@ -1050,8 +1053,15 @@ class SearchWindow(QWidget):
             self._follow_selection()
             self._result_hints.show()
             self._footer_dot.set_color(ThemeColors.POSITIVE)
-            self.status_label.setText(f"{len(results)} results found")
-            self.status_label.setAccessibleDescription(f"{len(results)} results found")
+            msg = f"{len(results)} results found"
+            if self.search_mode == "semantic":
+                score = results[0].score
+                if score is None:
+                    msg += " (unknown relevance)"
+                elif score < WEAK_MATCH_THRESHOLD:
+                    msg += " (weak matches)"
+            self.status_label.setText(msg)
+            self.status_label.setAccessibleDescription(msg)
             self.status_label.show()
             self._set_content_height(self.BASE_RESULTS_HEIGHT)
         else:
@@ -1102,6 +1112,7 @@ class SearchWindow(QWidget):
 
         self._error_detail_label.setTextFormat(Qt.PlainText)
         self._error_detail_label.setText(message)
+        self._announce_error(self._error_detail_label)
         self.status_label.setText("Search unavailable — see details above")
         self.status_label.setAccessibleDescription("Error: " + message)
         self.status_label.setStyleSheet(f"color: {ThemeColors.ERROR}; font-size: 12px; font-weight: 500;")
@@ -1168,10 +1179,41 @@ class SearchWindow(QWidget):
         self.close_preview()
         super().hideEvent(event)
 
-    def open_file(self, file_path: str):
-        if not self._refresh_scope() and self._results_current and self.config.allows(Path(file_path)):
-            os.startfile(file_path)
-            self.hide()
+    def open_file(self, file_path: str, *, reveal: bool = False):
+        """All mouse, preview and keyboard activation passes through this check."""
+        import subprocess
+
+        if self._refresh_scope() or not self._results_current:
+            return
+        path = Path(file_path)
+        if not self.config.allows(path):
+            self._activation_error("File unavailable or outside your search folders.")
+            return
+        # Unknown extensions, scripts and shortcuts always go to Explorer.
+        documents = {".txt", ".pdf", ".docx", ".xlsx", ".pptx", ".md", ".csv",
+                     ".rtf", ".odt", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+        try:
+            if reveal or path.suffix.lower() not in documents:
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(file_path)])
+            else:
+                os.startfile(file_path)
+        except (AttributeError, OSError, ValueError):
+            self._activation_error("Could not open file. Check the default app or use Ctrl+Enter to reveal.")
+            return
+        self.hide()
+
+    def _activation_error(self, message):
+        self.status_label.setText(message)
+        self.status_label.setAccessibleDescription(message)
+        self.status_label.show()
+        self._footer_dot.set_color(ThemeColors.ERROR)
+        self._announce_error(self.status_label)
+
+    @staticmethod
+    def _announce_error(label):
+        from PySide6.QtGui import QAccessible, QAccessibleEvent
+
+        QAccessible.updateAccessibility(QAccessibleEvent(label, QAccessible.Event.Alert))
 
     def eventFilter(self, watched, event):
         # QLineEdit processes Return before the parent sees the key.
@@ -1192,13 +1234,8 @@ class SearchWindow(QWidget):
         if event.isAutoRepeat() or not self._results_current or not self.scroll_area.isVisible():
             return True
         result = self.results_list.get_selected_result()
-        if not self._refresh_scope() and result and self.config.allows(Path(result.file_path)):
-            if modifiers == Qt.NoModifier:
-                self.open_file(result.file_path)
-            elif sys.platform == "win32":
-                import subprocess
-                subprocess.Popen(["explorer", "/select,", os.path.normpath(result.file_path)])
-                self.hide()
+        if result:
+            self.open_file(result.file_path, reveal=modifiers == Qt.ControlModifier)
         return True
 
     def keyPressEvent(self, event):
@@ -1247,34 +1284,45 @@ class SearchWindow(QWidget):
         self.drag_pos = None
         event.accept()
 
-    def closeEvent(self, event):
+    def _start_search_worker(self):
+        self.search_thread = QThread()
+        self.search_worker = SearchWorker(self.search_engine)
+        self.search_worker.set_request_id(self._active_request_id)
+        self.search_worker.moveToThread(self.search_thread)
+        self.search_requested.connect(self.search_worker.do_search)
+        self.search_worker.event_ready.connect(self._on_search_event)
+        self.search_thread.start()
+
+    def reopen_index(self):
+        self._invalidate_search()
+        self.search_engine = HybridSearch(self.config)
+        self.engine_error = None
+        if self.search_worker:
+            self.search_worker.search_engine = self.search_engine
+        else:
+            self._start_search_worker()
+
+    def stop_workers(self):
         self._scope_timer.stop()
-        if self._staleness_thread is not None:
-            self._staleness_thread.quit()
-            self._staleness_thread.wait()
-            if self._staleness_worker is not None:
-                self._staleness_worker.deleteLater()
-            self._staleness_thread.deleteLater()
-            self._staleness_worker = None
-            self._staleness_thread = None
-        if self._update_thread is not None:
-            self._update_thread.quit()
-            self._update_thread.wait()
-            if self._update_worker is not None:
-                self._update_worker.deleteLater()
-            self._update_thread.deleteLater()
-            self._update_worker = None
-            self._update_thread = None
-        if self.search_thread is not None:
+        self.search_timer.stop()
+        self.preview_pane.clear()
+        if self.search_worker:
             self.search_worker.cancel()
-            self.search_thread.quit()
-            self.search_thread.wait()
-            self.search_worker.deleteLater()
-            self.search_thread.deleteLater()
-            self.search_worker = None
-            self.search_thread = None
+        self.finish_hotkey("Stopping")
         if self._hotkey_listener is not None:
             self._hotkey_listener.stop()
+            self._hotkey_listener = None
+        threads = [self._staleness_thread, self._update_thread, self.search_thread]
+        for thread in threads:
+            if thread:
+                thread.quit()
+        return not self.preview_pane.busy() and not any(thread and thread.isRunning() for thread in threads)
+
+    def closeEvent(self, event):
+        if not self.stop_workers():
+            event.ignore()
+            QTimer.singleShot(50, self, self.close)
+            return
         super().closeEvent(event)
 
     def set_settings_window(self, window):
@@ -1319,11 +1367,30 @@ class SearchWindow(QWidget):
             self._configured_folders = list(config.folders)
             self.folders_changed_requested.emit(list(config.folders))
 
-    def _restart_hotkey(self, hotkey: str) -> None:
-        if self._hotkey_listener is not None:
+    def prepare_hotkey(self, hotkey: str) -> bool:
+        if self._hotkey_listener and self._hotkey_listener.hotkey == hotkey:
+            return True
+        candidate = HotkeyListener(hotkey, self.toggle_requested.emit)
+        if not candidate.start():
+            self._activation_error("Shortcut unavailable. Open Haydar from the tray or change Settings.")
+            return False
+        self._pending_hotkey = candidate
+        return True
+
+    def finish_hotkey(self, error: str):
+        candidate, self._pending_hotkey = self._pending_hotkey, None
+        if candidate is None:
+            return
+        if error:
+            candidate.stop()
+            return
+        if self._hotkey_listener:
             self._hotkey_listener.stop()
-        self._hotkey_listener = HotkeyListener(hotkey, self.toggle_requested.emit)
-        self._hotkey_listener.start()
+        self._hotkey_listener = candidate
+
+    def _restart_hotkey(self, hotkey: str) -> None:
+        if self.prepare_hotkey(hotkey):
+            self.finish_hotkey("")
 
     def _show_whatsnew_banner(self, version: str) -> None:
         self._whatsnew_banner = QFrame()

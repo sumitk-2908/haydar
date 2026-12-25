@@ -68,15 +68,17 @@ if os.path.exists(_rg):
     binaries += [(_rg, os.path.join("haydar", "bin"))]
 
 # --- Analysis (both executables share one MERGE / COLLECT onedir tree) ---------
+# Test builds only. Never install the socket audit hook in release packages.
+probe_hooks = ["scripts/offline_hook.py"] if os.environ.get("HAYDAR_BUILD_OFFLINE_PROBE") == "1" else []
 gui_a = Analysis(
-    ["src/haydar/gui_main.py"],
+    ["scripts/offline_gui.py" if probe_hooks else "src/haydar/gui_main.py"],
     pathex=["src"],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=probe_hooks,
     excludes=[],
     noarchive=False,
 )
@@ -89,7 +91,7 @@ cli_a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=probe_hooks,
     excludes=[],
     noarchive=False,
 )

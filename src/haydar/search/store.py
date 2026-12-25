@@ -9,19 +9,13 @@ from contextlib import suppress
 from typing import Any
 
 from haydar.config import DB_DIR, MODELS_DIR, HaydarConfig
+from haydar.models import _model_cache_name as _model_cache_name
+from haydar.models import local_snapshot
 
 # Populated lazily inside VectorStore.__init__ so importing this module never
 # pays ChromaDB/PyTorch import cost, while remaining patchable in unit tests.
 chromadb: Any = None
 SentenceTransformerEmbeddingFunction: Any = None
-
-
-def _model_cache_name(model_name: str) -> str:
-    """Return Hugging Face's cache directory name for a configured model."""
-    normalized = model_name.strip().replace("\\", "/").strip("/")
-    if "/" not in normalized:
-        normalized = f"sentence-transformers/{normalized}"
-    return "models--" + normalized.replace("/", "--")
 
 
 def _classify_storage_error(exc: Exception, operation: str) -> tuple[str, str]:
@@ -57,8 +51,13 @@ class VectorStoreError(Exception):
 
 
 class VectorStore:
+    # SentenceTransformerEmbeddingFunction shares models across store instances.
+    # Give queued searches a turn between bounded inference calls.
+    _embed_lock = threading.RLock()
+    _query_gate = threading.Lock()
+
     def __init__(
-        self, config: HaydarConfig, allow_download: bool = True
+        self, config: HaydarConfig, allow_download: bool = False
     ) -> None:
         from haydar.ownership import store_ownership
 
@@ -66,27 +65,38 @@ class VectorStore:
         try:
             self._open(config, allow_download)
         except BaseException:
-            self._release()
+            if hasattr(self, "client"):
+                self.close()
+            else:
+                self._release()
             raise
 
     def _open(self, config: HaydarConfig, allow_download: bool) -> None:
+        from haydar.search.generations import (
+            active_config,
+            active_dir,
+            guard_initial,
+            manifest,
+        )
+
+        self.root = active_dir()
+        active = manifest()
+        config = active_config(config)
         self.config = config
-        self._embed_lock = threading.RLock()
 
         # Ensure sentence-transformers caches models in our directory. Done here
         # (not at import time) so importing this module has no global side effects.
         os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(MODELS_DIR)
 
-        # A cache for some unrelated model is insufficient. Require this exact
-        # configured model and at least one snapshot payload.
-        expected_model = MODELS_DIR / _model_cache_name(config.embedding_model)
-        model_complete = expected_model.is_dir() and any(
-            path.is_file() for path in expected_model.glob("snapshots/**/*")
-        )
-        if not allow_download and not model_complete:
+        if allow_download and not active:
+            from haydar.setup import _default_model_prefetcher
+
+            _default_model_prefetcher(config.embedding_model, MODELS_DIR, None, None)
+        snapshot = local_snapshot(config.embedding_model, MODELS_DIR, active.get("revision"))
+        if snapshot is None:
             raise VectorStoreError(
-                f"The embedding model '{config.embedding_model}' was not found locally.",
-                hint="Run `haydar-cli.exe init` to download the configured model.",
+                "The verified embedding model was not found locally. Run Repair / Rebuild.",
+                hint="Run haydar-cli.exe init for setup or reindex --yes to repair.",
             )
 
         # Heavy AI/DB libraries are imported lazily here so launching the Qt
@@ -104,14 +114,16 @@ class VectorStore:
             SentenceTransformerEmbeddingFunction = _SentenceTransformerEF
 
         try:
-            self.client = chromadb.PersistentClient(path=str(DB_DIR))
+            if active and not (self.root / "chroma.sqlite3").is_file():
+                raise RuntimeError("Missing collection. Run Repair.")
+            self.client = chromadb.PersistentClient(path=str(self.root))
         except Exception as exc:
             message, hint = _classify_storage_error(exc, "could not be opened")
             raise VectorStoreError(message, hint=hint) from exc
 
         try:
             self.embedding_function = SentenceTransformerEmbeddingFunction(
-                model_name=config.embedding_model
+                model_name=str(snapshot.resolve()), local_files_only=True, trust_remote_code=False
             )
         except Exception as exc:
             hint = (
@@ -125,14 +137,50 @@ class VectorStore:
             ) from exc
 
         try:
-            self.collection = self.client.get_or_create_collection(
-                name="haydar_files",
-                embedding_function=self.embedding_function,
-                metadata={"hnsw:space": "cosine"}
-            )
+            model = getattr(self.embedding_function, "_model", None)
+            if model is not None:
+                self.revision = snapshot.name
+                self.tokenizer = type(model.tokenizer).__name__
+                if active.get("chunk_policy") != "word-spans-v1":
+                    from copy import deepcopy
+
+                    # Never mutate the shared tokenizer used by concurrent queries.
+                    backend = deepcopy(model.tokenizer.backend_tokenizer)
+                    backend.no_padding()
+                    backend.no_truncation()
+                    self.content_limit = min(model.max_seq_length, model.tokenizer.model_max_length) - (
+                        model.tokenizer.num_special_tokens_to_add(pair=False)
+                    )
+                    if self.content_limit < 1:
+                        raise ValueError("Model has no room for content tokens")
+                    self.offsets = lambda text: backend.encode(text, add_special_tokens=False).offsets
+            else:
+                self.revision = type(self.embedding_function).__qualname__
+                self.tokenizer = self.revision
+            if active:
+                if (self.revision != active["revision"] or self.tokenizer != active["tokenizer"]
+                        or active["dimension"] != self.embed_probe()):
+                    raise RuntimeError("Model changed. Rebuild the index.")
+                self.collection = self.client.get_collection(
+                    name="haydar_files", embedding_function=self.embedding_function
+                )
+            else:
+                self.collection = self.client.get_or_create_collection(
+                    name="haydar_files", embedding_function=self.embedding_function,
+                    metadata={"hnsw:space": "cosine"}
+                )
+                if hasattr(self, "content_limit"):
+                    guard_initial(config, self)
         except Exception as exc:
             message, hint = _classify_storage_error(exc, "collection initialization")
             raise VectorStoreError(message, hint=hint) from exc
+
+    def close(self):
+        if self._release.alive:
+            try:
+                self.client.close()
+            finally:
+                self._release()
 
     def embed_probe(self, text: str = "haydar embedding probe") -> int:
         """Prove the configured model can actually embed text; return its dimension.
@@ -168,46 +216,39 @@ class VectorStore:
         """Add documents to the collection."""
         if not ids:
             return
-        with self._embed_lock:
-            self.collection.upsert(
-                ids=ids,
-                documents=documents,
-                metadatas=metadatas
-            )
+        cap = min(16, self.client.get_max_batch_size())
+        for start in range(0, len(ids), cap):
+            # A queued query owns this gate while waiting for the current slice.
+            with self._query_gate:
+                pass
+            with self._embed_lock:
+                self.collection.upsert(ids=ids[start:start+cap], documents=documents[start:start+cap],
+                                       metadatas=metadatas[start:start+cap])
+
+    def _delete_where(self, where):
+        cap = min(256, self.client.get_max_batch_size())
+        while True:
+            ids = self.collection.get(where=where, include=[], limit=cap)["ids"]
+            if ids:
+                self.collection.delete(ids=ids)
+            if len(ids) < cap:
+                return
 
     def delete_by_filepath(self, filepath: str) -> None:
-        """Delete all chunks belonging to a specific file path."""
-        results = self.collection.get(
-            where={"file_path": filepath},
-            include=[]
-        )
-        if results and results.get("ids"):
-            self.collection.delete(ids=results["ids"])
+        self._delete_where({"file_path": filepath})
 
     def delete_by_filepaths(self, filepaths: list[str]) -> None:
-        """Delete all chunks belonging to a list of file paths."""
-        if not filepaths:
-            return
-
-        # ChromaDB 'in' operator has limits, but we can do it via get+delete
-        # To handle potentially large lists, we fetch and delete in batches of 100
-        batch_size = 100
-        for i in range(0, len(filepaths), batch_size):
-            batch = filepaths[i:i + batch_size]
-            results = self.collection.get(
-                where={"file_path": {"$in": batch}},
-                include=[]
-            )
-            if results and results.get("ids"):
-                self.collection.delete(ids=results["ids"])
+        for i in range(0, len(filepaths), 100):
+            self._delete_where({"file_path": {"$in": filepaths[i:i+100]}})
 
     def purge_scope(self, config: HaydarConfig) -> None:
         """Include retired vectors with no SQLite row. Deletion shifts later pages."""
         from pathlib import Path
 
         offset = 0
+        cap = min(256, self.client.get_max_batch_size())
         while True:
-            page = self.collection.get(limit=256, offset=offset, include=["metadatas"])
+            page = self.collection.get(limit=cap, offset=offset, include=["metadatas"])
             if not page["ids"]:
                 return
             retired = []
@@ -221,17 +262,15 @@ class VectorStore:
 
     def query(self, query_text: str, n_results: int = 10) -> list[dict]:
         """Semantic search."""
-        with self._embed_lock:
-            results = self.collection.query(
-                query_texts=[query_text],
-                n_results=n_results,
-                include=["documents", "metadatas", "distances"]
-            )
-        return self._format_query_results(results)
+        return self.query_with_filter(query_text, n_results=n_results)
 
     def query_with_filter(self, query_text: str, where_document: dict | None = None, n_results: int = 10) -> list[dict]:
         """Search with optional document content filter."""
-        with self._embed_lock:
+        from haydar.search.generations import interrupted
+
+        if interrupted(self.root):
+            raise VectorStoreError("An index write was interrupted. Choose Repair / Rebuild in Settings.")
+        with self._query_gate, self._embed_lock:
             results = self.collection.query(
                 query_texts=[query_text],
                 n_results=n_results,
@@ -249,7 +288,7 @@ class VectorStore:
         ids = results["ids"][0]
         documents = results.get("documents", [[]])[0]
         metadatas = results.get("metadatas", [[]])[0]
-        distances = results.get("distances", [[]])[0]
+        distances = (results.get("distances") or [[]])[0]
 
         for i in range(len(ids)):
             formatted_results.append({
@@ -265,11 +304,7 @@ class VectorStore:
         """Return stats: files_indexed, chunks_stored, db_size_bytes."""
         chunks_stored = self.collection.count()
 
-        all_metadatas = self.collection.get(include=["metadatas"])["metadatas"]
-        if all_metadatas:
-            files_indexed = len(set(m.get("file_path") for m in all_metadatas if m and "file_path" in m))
-        else:
-            files_indexed = 0
+        files_indexed = len(self.get_all_file_paths())
 
         db_size_bytes = 0
         if DB_DIR.exists():
@@ -298,12 +333,15 @@ class VectorStore:
 
     def get_all_file_paths(self) -> set[str]:
         """Return all unique file paths in the index."""
-        results = self.collection.get(include=["metadatas"])
-        metadatas = results.get("metadatas", [])
-        if not metadatas:
-            return set()
-
-        return {str(m["file_path"]) for m in metadatas if m and "file_path" in m}
+        paths: set[str] = set()
+        offset = 0
+        while True:
+            page = self.collection.get(limit=256, offset=offset, include=["metadatas"])
+            rows = page.get("metadatas") or []
+            paths.update(str(m["file_path"]) for m in rows if m and "file_path" in m)
+            if len(rows) < 256:
+                return paths
+            offset += len(rows)
 
     def get_file_hash(self, filepath: str) -> str | None:
         """Get stored hash for a file path."""

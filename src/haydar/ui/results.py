@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from haydar.search.hybrid import SearchResult
+from haydar.search.hybrid import WEAK_MATCH_THRESHOLD, SearchResult
 from haydar.ui.icons import file_icon_name, icon_pixmap
 from haydar.ui.motion import animate_row_cascade
 from haydar.ui.theme import ThemeColors, ThemeMetrics
@@ -67,16 +67,18 @@ def _format_relative_time(mtime: float) -> str:
     return f"{int(delta // (86400 * 7))}w ago"
 
 
-def _score_tier(score: float, mode: str) -> str:
+def _score_tier(score: float | None, mode: str) -> str:
     if mode == "keyword":
         return "Exact"
+    if score is None:
+        return "Unknown"
     if score >= 0.72:
         return "Best"
     if score >= 0.52:
         return "Strong"
-    if score >= 0.35:
+    if score >= WEAK_MATCH_THRESHOLD:
         return "Good"
-    return "Related"
+    return "Weak"
 
 
 def _highlight_snippet_html(snippet: str, query: str, mode: str) -> str:
@@ -109,12 +111,12 @@ class _SignalBars(QWidget):
         self.setFixedSize(18, 11)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
-    def set_value(self, score: float, mode: str) -> None:
-        s = max(0.0, min(1.0, float(score)))
+    def set_value(self, score: float | None, mode: str) -> None:
+        s = max(0.0, min(1.0, float(score or 0)))
         self._level = max(1, min(4, round(s * 4)))
         self._color = ThemeColors.KEYWORD_ACCENT if mode == "keyword" else ThemeColors.ACCENT
-        tier = _score_tier(s, mode)
-        self.setToolTip(f"{tier} match ({int(round(s * 100))}%)")
+        tier = _score_tier(score, mode)
+        self.setToolTip(f"{tier} match ({int(round(s * 100))}%)" if score is not None else "Unknown relevance")
         self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -249,14 +251,14 @@ class ResultItem(QFrame):
         name_fm = QFontMetrics(self.filename_label.font())
         max_name_w = max(80, int(avail * 0.5))
         self.filename_label.setText(name_fm.elidedText(self.result.filename, Qt.ElideMiddle, max_name_w))
-        self.filename_label.setToolTip(self.result.filename)
+        self.filename_label.setToolTip(html.escape(self.result.filename))
 
         crumb = _format_breadcrumb(self.result.folder)
         path_fm = QFontMetrics(self.path_label.font())
         name_used = min(max_name_w, name_fm.horizontalAdvance(self.result.filename))
         path_avail = max(40, avail - name_used - 10)
         self.path_label.setText(path_fm.elidedText(crumb, Qt.ElideMiddle, path_avail))
-        self.path_label.setToolTip(self.result.folder)
+        self.path_label.setToolTip(html.escape(self.result.folder))
 
         snip_raw = _prepare_snippet(self.result.snippet)
         snip_fm = QFontMetrics(self.snippet_label.font())
@@ -293,9 +295,9 @@ class ResultItem(QFrame):
         if len(desc_snippet) > 100:
             desc_snippet = desc_snippet[:97] + "..."
         tier = _score_tier(result.score, mode)
-        pct = int(round(max(0.0, min(1.0, float(result.score))) * 100))
+        pct = f" ({result.score:.0%})" if result.score is not None else ""
         self.setAccessibleName(result.filename)
-        self.setAccessibleDescription(f"{result.folder}\n{desc_snippet}\nRelevance: {tier} ({pct}%)")
+        self.setAccessibleDescription(f"{result.folder}\n{desc_snippet}\nRelevance: {tier}{pct}")
         self.update()
 
     def set_selected(self, selected: bool) -> None:

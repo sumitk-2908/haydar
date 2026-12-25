@@ -2,39 +2,22 @@
 
 ## Supported versions
 
-Haydar is pre-1.0. Security fixes are applied to the latest released version
-only. Always run the most recent release.
+Only the latest published release receives security fixes. Its support window ends when the next release replaces it. Older releases and development snapshots receive no separate fixes.
 
-| Version | Supported |
-|---------|-----------|
-| latest  | ✅ |
-| older   | ❌ |
+## Files and local data
 
-## Threat model
+A document in a selected folder can come from email, a shared drive or another person. Treat imported files as untrusted. Parsing PDFs, Office documents and images invokes third-party code. Parser limits reduce resource use but do not provide a security sandbox. Keep Windows, document readers and any separately installed Tesseract up to date.
 
-Haydar is a **fully-local, single-user** tool. The person running it owns the
-machine, the index, and the files being indexed. There is no server, no network
-service, and no multi-tenant boundary — for any locally-sourced content, the
-attacker and the victim are the same person.
+Search results and previews display plain text or escaped excerpts. Opening a supported document invokes its Windows association. That application may run active content or use the network. Haydar reveals scripts, shortcuts and unknown file types in Explorer. Use **Ctrl+Enter** to reveal any result without opening the document.
 
-Consequences:
+The local profile contains paths, extracted text, embeddings, indexing state and logs. It relies on the permissions of the Windows account. Use a dedicated private folder outside synced or shared storage. Protect backups like the originals. Index cleanup does not securely erase filesystem history or remove separate backups. Older logs can contain paths and exception text. Review any material before sharing it. Haydar does not upload diagnostics automatically.
 
-- "Path traversal" / "markup injection" over your *own* indexed files are
-  robustness/correctness concerns, not privilege-crossing vulnerabilities.
-- Snippets in the UI are rendered as plain text, and file content is never
-  executed.
+## Network and distribution
 
-**The one trust boundary that matters is the ripgrep download.** The keyword
-search binary is fetched from GitHub Releases and **executed**, so it is verified
-against a hardcoded SHA-256 checksum (`src/haydar/ripgrep.py`), fail-closed: an
-unknown or mismatched checksum is a hard error, never a warning. The pinned
-checksums must be updated in lockstep with the ripgrep `VERSION`. Never bypass
-this verification.
-
-Distribution note: end users run a frozen PyInstaller EXE, so their dependency
-versions are fixed at build time. The EXEs are currently **unsigned**, so Windows
-SmartScreen warns on first launch — verify the published `.sha256` (see
-`verify.ps1`) to confirm integrity.
+- Setup or explicit repair may contact Hugging Face. The default MiniLM snapshot has a fixed commit and SHA-256 checks for the tokenizer, configuration, pooling and weights in `src/haydar/models.py`. Custom model repositories require separate review.
+- Packaged builds include ripgrep. When provisioning it, Haydar verifies the archive against SHA-256 pins in `src/haydar/ripgrep.py` before extraction. Review the release and update pins together with the version.
+- Automatic update checks query GitHub Releases. Disable them in **Settings > Advanced**. Optional Windows OCR requires a separate Tesseract installation. See [network controls](docs/configuration.md#network-activity).
+- The Windows executables are unsigned. Verify the published SHA-256 before installation. A checksum from the same release can detect accidental damage but cannot establish publisher identity if that release is compromised.
 
 ## Reporting a vulnerability
 

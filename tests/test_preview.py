@@ -145,3 +145,39 @@ def test_scope_change_rejects_queued_preview_and_activation(qtbot, tmp_haydar, t
     assert not window.preview_pane.text.toPlainText()
     assert window.skipped_label.isHidden()
     assert path.read_text() == "needle"
+
+
+def test_slow_preview_keeps_only_latest_selection(qtbot, tmp_path, monkeypatch):
+    import threading
+
+    from PySide6.QtCore import QTimer
+
+    pane = PreviewPane()
+    qtbot.addWidget(pane)
+    running = threading.Event()
+    release = threading.Event()
+    reads = []
+
+    def load(path, cancel):
+        reads.append(path.name)
+        if len(reads) == 1:
+            running.set()
+            release.wait(5)
+        return "Text preview", path.name
+
+    monkeypatch.setattr("haydar.ui.preview._load", load)
+    pane.preview(result(tmp_path / "slow.txt"), "")
+    qtbot.waitUntil(running.is_set)
+    try:
+        for i in range(10):
+            pane.preview(result(tmp_path / f"{i}.txt"), "")
+            pane._timer.stop()
+            pane._start_load()
+        tick = []
+        QTimer.singleShot(10, lambda: tick.append(True))
+        qtbot.waitUntil(lambda: bool(tick), timeout=500)
+        assert reads == ["slow.txt"]
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: pane.text.toPlainText() == "9.txt")
+    assert reads == ["slow.txt", "9.txt"]

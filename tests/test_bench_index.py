@@ -29,13 +29,11 @@ _PATH_NAMES = (
 def _restore_haydar_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     """Undo ``configure_data_dir``'s module-level rebinding after the test."""
     import haydar.config as config_module
-    import haydar.indexer.cache as cache_module
     import haydar.indexer.extractors as extractors_module
     import haydar.search.store as store_module
 
     for name in _PATH_NAMES:
         monkeypatch.setattr(config_module, name, getattr(config_module, name))
-    monkeypatch.setattr(cache_module, "DB_DIR", cache_module.DB_DIR)
     monkeypatch.setattr(extractors_module, "CACHE_DIR", extractors_module.CACHE_DIR)
     monkeypatch.setattr(store_module, "DB_DIR", store_module.DB_DIR)
     monkeypatch.setattr(store_module, "MODELS_DIR", store_module.MODELS_DIR)
@@ -124,3 +122,31 @@ def test_mocked_main_writes_machine_readable_result(tmp_path, monkeypatch):
     assert payload["corpus"]["files"] == 1
     assert payload["runs"][0]["files_indexed"] == 1
     assert payload["runs"][0]["cold_search_ms"] is None
+
+
+def test_benchmark_owns_only_unique_children(tmp_path, monkeypatch):
+    _restore_haydar_paths(monkeypatch)
+    corpus = tmp_path / "private-corpus"
+    corpus.mkdir()
+    (corpus / "a.txt").write_text("searchable document")
+    data = tmp_path / "data"
+    sentinel = data / "db" / "keep"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_text("existing")
+    queries = tmp_path / "queries"
+    queries.write_text("private query")
+    output = tmp_path / "run.json"
+    assert bench_index.main(["--corpus", str(corpus), "--data-dir", str(data),
+                             "--queries", str(queries), "--repeat", "2", "--output", str(output)]) == 0
+    assert sentinel.read_text() == "existing"
+    assert "private query" not in output.read_text()
+    assert "private-corpus" not in output.read_text()
+
+
+def test_benchmark_rejects_incomplete_corpus_before_queries(tmp_path, monkeypatch):
+    _restore_haydar_paths(monkeypatch)
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "blank.txt").write_text("  ")
+    with pytest.raises(RuntimeError, match="Incomplete benchmark"):
+        bench_index.main(["--corpus", str(corpus)])

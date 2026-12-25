@@ -6,7 +6,7 @@ from typer.testing import CliRunner
 
 from haydar.cli import app
 from haydar.config import HaydarConfig
-from haydar.indexer.engine import IndexSnapshot, JobKind, JobOutcome, JobPhase
+from haydar.indexer.engine import IndexSnapshot, JobOutcome, JobPhase
 from haydar.ocr import TesseractInfo, TesseractStatus
 
 runner = CliRunner()
@@ -129,6 +129,7 @@ def test_cli_status_reports_completed_index(tmp_haydar):
         initial_index_state="complete",
     ).save()
     with (
+        patch("haydar.search.generations.problem", return_value=""),
         patch("haydar.search.store.VectorStore") as store,
         patch("haydar.cli.detect_tesseract", return_value=TesseractInfo(
             TesseractStatus.NOT_FOUND, None, None
@@ -147,28 +148,33 @@ def test_cli_status_reports_completed_index(tmp_haydar):
     store.return_value.get_stats.assert_called_once()
 
 
+def test_status_offers_repair_without_opening_missing_index(tmp_haydar):
+    HaydarConfig(folders=[], search_ready=True, initial_index_state="complete").save()
+    with patch("haydar.search.store.VectorStore") as store:
+        result = runner.invoke(app, ["status"])
+    assert result.exit_code == 0
+    assert "reindex" in result.stdout
+    store.assert_not_called()
+
+
 def test_cli_config(tmp_haydar):
     HaydarConfig(folders=[], chunk_size=321).save()
     result = runner.invoke(app, ["config"])
 
     assert result.exit_code == 0
     assert "config.json" in result.stdout
-    assert "321 words" in result.stdout
+    assert "321 tokens" in result.stdout
 
 
 def test_cli_reindex(tmp_haydar):
-    config = HaydarConfig(folders=[str(tmp_haydar)], search_ready=True, folders_configured=True)
+    config = HaydarConfig(folders=[], search_ready=True, schema_version=0)
     config.save()
-    with patch("haydar.indexer.engine.IndexingEngine") as engine:
-        run_job = engine.return_value.__enter__.return_value.run_job
-        run_job.return_value = IndexSnapshot(outcome=JobOutcome.COMPLETE)
+    with patch("haydar.search.generations.rebuild") as rebuild:
+        rebuild.return_value = IndexSnapshot(outcome=JobOutcome.COMPLETE)
         result = runner.invoke(app, ["reindex", "--yes"])
-
     assert result.exit_code == 0
-    run_job.assert_called_once()
-    assert run_job.call_args.kwargs["kind"] is JobKind.REBUILD
-    assert run_job.call_args.kwargs["force"] is True
-    assert HaydarConfig.load().initial_index_state == "complete"
+    rebuild.assert_called_once()
+    assert rebuild.call_args.args[0].schema_version == 0
 
 
 def _invoke_update(config: HaydarConfig, latest: str | None, *args: str):
@@ -252,7 +258,7 @@ def test_commands_refuse_before_search_is_ready(command):
 
 
 @pytest.mark.parametrize("state", ["not_started", "running", "paused"])
-def test_search_works_while_the_initial_index_is_incomplete(state):
+def test_search_works_while_the_initial_index_is_incomplete(state, tmp_haydar):
     """A partial index is a valid state to search."""
     config = HaydarConfig(
         folders=[r"C:\Docs"], search_ready=True, initial_index_state=state
@@ -270,7 +276,7 @@ def test_search_works_while_the_initial_index_is_incomplete(state):
 
 
 @pytest.mark.parametrize("state", ["not_started", "running", "paused"])
-def test_watch_refuses_while_the_initial_index_is_unsafe(state):
+def test_watch_refuses_while_the_initial_index_is_unsafe(state, tmp_haydar):
     """The watcher gate is never bypassed: it would race the crawl for the lock."""
     config = HaydarConfig(
         folders=[r"C:\Docs"], search_ready=True, initial_index_state=state
@@ -288,7 +294,7 @@ def test_watch_refuses_while_the_initial_index_is_unsafe(state):
 
 
 @pytest.mark.parametrize("state", ["complete", "cancelled", "failed"])
-def test_watch_starts_after_a_safe_terminal_state(state):
+def test_watch_starts_after_a_safe_terminal_state(state, tmp_haydar):
     config = HaydarConfig(
         folders=[r"C:\Docs"], search_ready=True, initial_index_state=state
     )

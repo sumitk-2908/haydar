@@ -1,18 +1,19 @@
 """Read-only search result previews. All file I/O runs off the UI thread."""
 
+import html
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import (
     QObject,
     QRunnable,
-    QSize,
     Qt,
     QThreadPool,
     QTimer,
     Signal,
     Slot,
 )
-from PySide6.QtGui import QImage, QImageReader, QPixmap
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -26,25 +27,18 @@ from PySide6.QtWidgets import (
 
 from haydar.config import IMAGE_EXTENSIONS, HaydarConfig, redirected
 from haydar.search.hybrid import SearchResult
-from haydar.search.preview import load_text_preview
+from haydar.search.preview import image_thumbnail, load_text_preview
 from haydar.ui.theme import ThemeColors
 
 
-def _load(path: Path) -> tuple[str, str | QImage]:
+def _load(path: Path, cancel=None) -> tuple[str, str | QImage]:
     if path.suffix.lower() in IMAGE_EXTENSIONS:
-        # QImageReader otherwise reports missing and unreadable images alike.
-        path.stat()
-        reader = QImageReader(str(path))
-        reader.setAutoTransform(True)
-        bounds = reader.size()
-        if bounds.isValid() and (bounds.width() > 600 or bounds.height() > 350):
-            reader.setScaledSize(bounds.scaled(QSize(600, 350), Qt.KeepAspectRatio))
-        image = reader.read()
+        image = QImage.fromData(image_thumbnail(path, cancel), "PNG")
         if image.isNull():
             raise ValueError("Unreadable image")
         return "Image preview", image
 
-    return load_text_preview(path)
+    return load_text_preview(path, cancel)
 
 
 class _Signals(QObject):
@@ -58,14 +52,17 @@ class _LoadPreview(QRunnable):
         self.request = request
         self.path = path
         self.signals = _Signals()
+        self.cancelled = threading.Event()
 
     def run(self):
+        if self.cancelled.is_set():
+            return
         try:
             if self.config is not None:
                 self.config.refresh_scope()
                 if not self.config.allows(self.path, available=False) or redirected(self.path):
                     raise PermissionError
-            status, body = _load(self.path)
+            status, body = _load(self.path, self.cancelled)
         except FileNotFoundError:
             self.signals.loaded.emit(self.request, "File no longer found.", "", False)
         except PermissionError:
@@ -73,7 +70,8 @@ class _LoadPreview(QRunnable):
         except Exception:
             self.signals.loaded.emit(self.request, "Preview unavailable.", "", True)
         else:
-            self.signals.loaded.emit(self.request, status, body, True)
+            if not self.cancelled.is_set():
+                self.signals.loaded.emit(self.request, status, body, True)
 
 
 class PreviewPane(QWidget):
@@ -85,7 +83,10 @@ class PreviewPane(QWidget):
         self.config = config
         self.setAccessibleName("File preview")
         self.setMinimumWidth(260)
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(1)
         self._request = 0
+        self._cancel_load: threading.Event | None = None
         self._image = QPixmap()
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -132,6 +133,7 @@ class PreviewPane(QWidget):
 
         footer = QHBoxLayout()
         self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
         self.status.setStyleSheet(f"color: {ThemeColors.TEXT_MUTED}; font-size: 12px;")
         footer.addWidget(self.status, 1)
@@ -141,8 +143,15 @@ class PreviewPane(QWidget):
         footer.addWidget(self.open_button)
         layout.addLayout(footer)
 
+    def busy(self) -> bool:
+        return self._pool.activeThreadCount() > 0
+
     def clear(self):
         self._timer.stop()
+        self._pool.clear()
+        if self._cancel_load:
+            self._cancel_load.set()
+            self._cancel_load = None
         self._request += 1
         self.open_button.setEnabled(False)
         self.path.clear()
@@ -161,9 +170,9 @@ class PreviewPane(QWidget):
     def preview(self, result: SearchResult, query: str):
         self.clear()
         self.title.setText(result.filename)
-        self.title.setToolTip(result.filename)
+        self.title.setToolTip(html.escape(result.filename))
         self.path.setText(result.file_path)
-        self.path.setToolTip(result.file_path)
+        self.path.setToolTip(html.escape(result.file_path))
         self.status.setText("Loading preview…")
         self.match_start = result.match_start
         self.passage = result.passage
@@ -174,8 +183,9 @@ class PreviewPane(QWidget):
 
     def _start_load(self):
         job = _LoadPreview(Path(self.path.text()), self._request, self.config)
+        self._cancel_load = job.cancelled
         job.signals.loaded.connect(self._display)
-        QThreadPool.globalInstance().start(job)
+        self._pool.start(job)
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
@@ -196,6 +206,7 @@ class PreviewPane(QWidget):
                 self.clear()
                 return
         self.status.setText(status)
+        self.setAccessibleDescription(f"{self.title.text()}. {status}")
         self.open_button.setEnabled(can_open)
         if isinstance(body, QImage):
             self.text.hide()

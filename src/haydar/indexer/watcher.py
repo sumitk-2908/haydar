@@ -44,7 +44,7 @@ from haydar.config import (
     is_excluded,
     redirected,
 )
-from haydar.indexer.engine import IndexingEngine
+from haydar.indexer.engine import IndexingEngine, WriteOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +115,10 @@ class WatchEventQueue:
     def set_overflow_callback(self, callback: Callable[[], None] | None) -> None:
         with self._condition:
             self._on_overflow = callback
+
+    def request_scan(self):
+        if not self._closed and self._on_overflow:
+            self._on_overflow()
 
     def __len__(self) -> int:
         with self._condition:
@@ -278,16 +282,19 @@ class _WatchEventHandler(FileSystemEventHandler):
 
     def on_created(self, event: FileSystemEvent) -> None:
         if event.is_directory:
+            self.queue.request_scan()
             return
         self._submit_index(event)
 
     def on_modified(self, event: FileSystemEvent) -> None:
         if event.is_directory:
+            self.queue.request_scan()
             return
         self._submit_index(event)
 
     def on_deleted(self, event: FileSystemEvent) -> None:
         if event.is_directory:
+            self.queue.request_scan()
             return
         path = Path(os.fsdecode(event.src_path))
         # Exclusions are not applied to removals: a path that became excluded
@@ -297,6 +304,7 @@ class _WatchEventHandler(FileSystemEventHandler):
 
     def on_moved(self, event: FileSystemEvent) -> None:
         if event.is_directory:
+            self.queue.request_scan()
             return
         source = Path(os.fsdecode(event.src_path))
         # Submitted first so the queue's insertion order preserves the causal
@@ -327,6 +335,7 @@ class SerializedWriter:
         self.poll_seconds = poll_seconds
         self.processed = 0
         self.failed = 0
+        self.on_failure: Callable[[str], None] = logger.error
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -369,7 +378,13 @@ class SerializedWriter:
             return False
         item.attempts += 1
         try:
-            self._apply(item)
+            outcome = self._apply(item)
+            if outcome is WriteOutcome.PERMANENT:
+                self.failed += 1
+                self.on_failure(f"Cannot index {item.path}. Check file size and format.")
+                return True
+            if outcome is WriteOutcome.RETRYABLE or outcome is False:
+                raise OSError("File unavailable or changed during indexing")
         except Exception as exc:
             self.failed += 1
             logger.debug(
@@ -378,18 +393,26 @@ class SerializedWriter:
                 item.attempts,
                 exc,
             )
-            self.queue.requeue(item)
+            if item.attempts >= MAX_WRITE_ATTEMPTS:
+                self.on_failure(f"Could not update {item.path} after {item.attempts} attempts: {exc}")
+            else:
+                self.queue.requeue(item)
             return True
         self.processed += 1
         return True
 
-    def _apply(self, item: PendingWrite) -> None:
+    def _apply(self, item: PendingWrite):
         if item.kind is WriteKind.REMOVE:
-            self.engine.remove_file(item.path)
-            logger.info("Removed: %s", item.path.name)
-            return
-        if self.engine.index_file(item.path):
-            logger.info("Indexed: %s", item.path.name)
+            if isinstance(self.engine, IndexingEngine):
+                from haydar.config import contains
+
+                if not any(contains(root, item.path) and Path(root).is_dir()
+                           for root in self.engine.config.roots()):
+                    return WriteOutcome.RETRYABLE
+                if item.path.is_file():
+                    return self.engine.index_file(item.path)
+            return self.engine.remove_file(item.path)
+        return self.engine.index_file(item.path)
 
 
 class FileWatcher:
@@ -415,6 +438,70 @@ class FileWatcher:
         # requires a stop/reconcile/restart rather than an in-place edit.
         self.folders: tuple[str, ...] = ()
         self._observer: Any = None
+        self._stopping = threading.Event()
+        self._monitor: threading.Thread | None = None
+        self._scan_requested = threading.Event()
+        self._callback = on_overflow
+
+    def set_failure_callback(self, callback):
+        self.writer.on_failure = callback
+
+    def _roots(self):
+        return tuple(root for root in self.config.roots()
+                     if Path(root).is_dir() and not redirected(Path(root))
+                     and not is_excluded(Path(root), self.config.excluded_patterns))
+
+    def _observe(self, roots):
+        if self._observer:
+            self._observer.stop()
+            self._observer.join(timeout=5)
+            if self._observer.is_alive():
+                raise TimeoutError("Previous observer has not stopped.")
+        observer = Observer()
+        handler = _WatchEventHandler(self.config, self.queue)
+        for root in roots:
+            observer.schedule(handler, root, recursive=True)
+        try:
+            observer.start()
+        except Exception:
+            observer.stop()
+            self.folders = ()
+            raise
+        self._observer = observer
+        self.folders = roots
+
+    def _monitor_roots(self):
+        # Poll independently of watchdog. A detached drive may never emit
+        # another event, including when it reconnects after sleep.
+        last = time.time()
+        last_poll = last
+        dropped = 0
+        while not self._stopping.wait(1):
+            try:
+                now = time.time()
+                roots = self._roots()
+                if dropped != self.queue.dropped:
+                    dropped = self.queue.dropped
+                    self._scan_requested.set()
+                resumed = now - last_poll > 10 or now < last_poll
+                last_poll = now
+                if now - last >= 300:
+                    self._scan_requested.set()
+                    last = now
+                if (roots != self.folders or resumed
+                        or self._observer is None or not self._observer.is_alive()
+                        or any(not emitter.is_alive() for emitter in self._observer.emitters)):
+                    self._observe(roots)
+                    self._scan_requested.set()
+                    last = now
+                if self._scan_requested.is_set() and not self._stopping.is_set():
+                    self._scan_requested.clear()
+                    if self._callback:
+                        self._callback()
+            except Exception:
+                logger.exception("Could not reconnect watcher")
+                self.writer.on_failure("Some folders are unavailable. Retrying the watcher.")
+                self._scan_requested.set()
 
     def set_overflow_callback(self, callback: Callable[[], None] | None) -> None:
         """Register what to do when a burst outruns the queue.
@@ -422,7 +509,8 @@ class FileWatcher:
         The application answers this with an incremental catch-up scan, which is
         the only way a dropped event is not a permanently missed file.
         """
-        self.queue.set_overflow_callback(callback)
+        self._callback = callback
+        self.queue.set_overflow_callback(self._scan_requested.set)
 
     def start(self, blocking: bool = True) -> None:
         """Start the observer and its writer against the current folder snapshot."""
@@ -430,39 +518,45 @@ class FileWatcher:
             logger.warning("No folders configured to watch.")
             return
 
-        observer = Observer()
-        handler = _WatchEventHandler(self.config, self.queue)
+        jobs = None
+        if blocking and self._callback is None:
+            from haydar.indexer.jobs import IndexJobCoordinator
 
-        watched: list[str] = []
-        for folder in self.config.roots():
-            folder_path = Path(folder)
-            if folder_path.is_dir() and not redirected(folder_path) and not is_excluded(folder_path, self.config.excluded_patterns):
-                observer.schedule(handler, str(folder_path), recursive=True)
-                watched.append(folder)
-                logger.info(f"Watching folder: {folder}")
+            jobs = IndexJobCoordinator(self.config)
+            if self.config.initial_index_state == "complete":
+                self.set_overflow_callback(jobs.catch_up)
             else:
-                logger.warning(f"Configured folder does not exist or is not a directory: {folder}")
-
-        self.folders = tuple(watched)
+                self.set_overflow_callback(jobs.start_incremental)
+            self._scan_requested.set()
+        try:
+            self._observe(self._roots())
+        except OSError:
+            logger.exception("Could not attach watcher")
+            self.writer.on_failure("Some folders are unavailable. Retrying the watcher.")
+            self._scan_requested.set()
         self.writer.start()
-        observer.start()
-        self._observer = observer
-        logger.info("File watcher started.")
-
+        self._monitor = threading.Thread(target=self._monitor_roots, name="haydar-roots", daemon=True)
+        self._monitor.start()
         if not blocking:
             return
-
-        logger.info("Press Ctrl+C to stop.")
         try:
-            while observer.is_alive():
-                observer.join(timeout=1)
+            while not self._stopping.wait(1):
+                pass
         except KeyboardInterrupt:
             logger.info("KeyboardInterrupt received. Stopping watcher...")
         finally:
+            self._stopping.set()
+            if jobs:
+                jobs.shutdown()
             self.stop()
 
     def stop(self) -> None:
         """Stop and join the observer, drain-stop the writer, release the engine."""
+        self._stopping.set()
+        if self._monitor:
+            self._monitor.join(6)
+            if self._monitor.is_alive():
+                raise TimeoutError("Folder monitoring is still stopping.")
         observer = self._observer
         if observer is not None:
             observer.stop()

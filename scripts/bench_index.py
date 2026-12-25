@@ -16,16 +16,19 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import platform
 import random
 import shutil
 import statistics
 import string
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import tracemalloc
+from collections import Counter
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -70,6 +73,8 @@ class RunResult:
     cold_search_ms: float | None
     warm_search_median_ms: float | None
     warm_search_p95_ms: float | None
+    first_commit_seconds: float
+    model_revision: str | None
 
 
 class _NullVectorStore:
@@ -186,7 +191,6 @@ def load_queries(path: Path | None) -> list[str]:
 def configure_data_dir(data_dir: Path) -> None:
     """Redirect every imported Haydar storage path to an isolated directory."""
     import haydar.config as config_module
-    import haydar.indexer.cache as cache_module
     import haydar.indexer.extractors as extractors_module
     import haydar.search.store as store_module
 
@@ -202,7 +206,6 @@ def configure_data_dir(data_dir: Path) -> None:
     }
     for name, value in paths.items():
         setattr(config_module, name, value)
-    cache_module.DB_DIR = paths["DB_DIR"]
     extractors_module.CACHE_DIR = paths["CACHE_DIR"]
     store_module.DB_DIR = paths["DB_DIR"]
     store_module.MODELS_DIR = paths["MODELS_DIR"]
@@ -212,17 +215,6 @@ def configure_data_dir(data_dir: Path) -> None:
             value.parent.mkdir(parents=True, exist_ok=True)
         else:
             value.mkdir(parents=True, exist_ok=True)
-
-
-def reset_run_data(data_dir: Path) -> None:
-    """Reset index/cache state while retaining a previously downloaded model."""
-    for child in ("db", "cache"):
-        path = data_dir / child
-        if path.exists():
-            shutil.rmtree(path)
-        path.mkdir(parents=True)
-    lock_path = data_dir / ".indexing.lock"
-    lock_path.unlink(missing_ok=True)
 
 
 def _start_memory_measurement() -> tuple[_PeakRSSSampler | None, int]:
@@ -264,7 +256,7 @@ def measure_searches(config: HaydarConfig, queries: Sequence[str]) -> tuple[floa
                 break
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         if not first_result_seen:
-            raise RuntimeError(f"Semantic benchmark query returned no results: {query!r}")
+            raise RuntimeError("Semantic benchmark query returned no results")
         latencies.append(elapsed_ms)
 
     warm = latencies[1:]
@@ -282,7 +274,8 @@ def run_once(
     data_dir: Path,
 ) -> RunResult:
     """Execute one clean indexing run and optional semantic-search phase."""
-    reset_run_data(data_dir)
+    if (data_dir / "db").exists() and any((data_dir / "db").iterdir()):
+        raise RuntimeError("Benchmark requires a fresh database")
     sampler, _ = _start_memory_measurement()
     store_patch = (
         patch("haydar.indexer.engine.VectorStore", return_value=_NullVectorStore())
@@ -294,10 +287,26 @@ def run_once(
         with store_patch, IndexingEngine(
             config, allow_download=store_mode == "real"
         ) as engine:
-            started = time.perf_counter()
-            stats = engine.index_all(force=True)
-            wall_time = time.perf_counter() - started
+            # A completed empty file has a cache row but no searchable passage.
+            expected, _ = corpus_stats(corpus)
+            commits: list[float] = []
+            snapshot = engine.run_job(force=True, on_committed=lambda s: commits.append(s.elapsed_seconds))
+            indexed = engine.cache.count_by_disposition().get("indexed", 0)
+            if (
+                snapshot.outcome is None or snapshot.outcome.value != "complete"
+                or snapshot.errors or snapshot.committed_files != expected
+                or indexed != expected or not commits
+            ):
+                raise RuntimeError(
+                    f"Incomplete benchmark ({indexed}/{expected} searchable files): "
+                    f"{snapshot.error_message}"
+                )
+            stats = snapshot.to_stats()
+            wall_time = snapshot.elapsed_seconds
             store_stats = engine.store.get_stats() if store_mode == "real" else {}
+            revision = engine.store.revision if store_mode == "real" else None
+            if store_mode == "real" and store_stats["files_indexed"] != expected:
+                raise RuntimeError("Stored file count mismatch")
     finally:
         baseline_rss, peak_rss = _stop_memory_measurement(sampler)
 
@@ -315,6 +324,8 @@ def run_once(
     database_bytes = int(store_stats.get("db_size_bytes", directory_size(data_dir / "db")))
     return RunResult(
         run=run_number,
+        first_commit_seconds=commits[0],
+        model_revision=revision,
         wall_time_seconds=wall_time,
         peak_rss_mb=peak_rss / (1024 * 1024),
         rss_delta_mb=(peak_rss - baseline_rss) / (1024 * 1024),
@@ -333,12 +344,22 @@ def run_once(
 def machine_metadata() -> dict[str, Any]:
     metadata: dict[str, Any] = {
         "platform": platform.platform(),
+        "logical_cpus": os.cpu_count(),
         "python": platform.python_version(),
         "processor": platform.processor() or "unknown",
         "haydar_version": __version__,
-        "gpu_used": False,
+        "gpu_used": False if os.environ.get("CUDA_VISIBLE_DEVICES") == "" else None,
         "memory_sampler": "psutil RSS sampled every 20 ms" if HAS_PSUTIL else "tracemalloc Python heap",
     }
+    try:
+        metadata["commit"] = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True
+        ).strip()
+        metadata["dirty"] = bool(subprocess.check_output(
+            ["git", "status", "--porcelain", "--", "src", "scripts"], cwd=Path(__file__).resolve().parents[1]
+        ))
+    except (OSError, subprocess.CalledProcessError):
+        metadata["commit"] = None
     if HAS_PSUTIL:
         metadata["installed_ram_gb"] = psutil.virtual_memory().total / (1024**3)
     return metadata
@@ -407,9 +428,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if data_dir == corpus or data_dir in corpus.parents or corpus in data_dir.parents:
             parser.error("--data-dir and --corpus must not contain one another")
         data_dir.mkdir(parents=True, exist_ok=True)
+        temporary_data = Path(tempfile.mkdtemp(prefix="haydar-run-", dir=data_dir))
+        data_dir = temporary_data
+        if (args.data_dir / "models").is_dir():
+            shutil.copytree(args.data_dir / "models", data_dir / "models")
 
     try:
-        configure_data_dir(data_dir)
         file_count, total_bytes = corpus_stats(corpus)
         if file_count == 0:
             parser.error(f"Corpus contains no files: {corpus}")
@@ -420,18 +444,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             config.embedding_batch_size = args.embedding_batch_size
 
         print(f"Mode: {args.store}; corpus: {file_count} files, {total_bytes / (1024 * 1024):.2f} MB")
-        results = [
-            run_once(
+        results = []
+        for run_number in range(1, args.repeat + 1):
+            run_dir = data_dir / str(run_number)
+            configure_data_dir(run_dir)
+            if (data_dir / "models").exists():
+                shutil.copytree(data_dir / "models", run_dir / "models", dirs_exist_ok=True)
+            results.append(run_once(
                 run_number=run_number,
                 store_mode=args.store,
                 corpus=corpus,
                 total_bytes=total_bytes,
                 config=config,
                 queries=queries,
-                data_dir=data_dir,
-            )
-            for run_number in range(1, args.repeat + 1)
-        ]
+                data_dir=run_dir,
+            ))
         for result in results:
             print_result(result)
 
@@ -446,7 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             "machine": machine_metadata(),
             "corpus": {
-                "path": str(corpus) if args.corpus is not None else "generated temporary corpus",
+                "mix": dict(Counter(p.suffix.lower() for p in corpus.rglob("*") if p.is_file())),
                 "generated": args.corpus is None,
                 "seed": args.seed if args.corpus is None else None,
                 "files": file_count,
@@ -458,7 +485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "chunk_size": config.chunk_size,
                 "chunk_overlap": config.chunk_overlap,
                 "repeat": args.repeat,
-                "queries": queries if args.store == "real" else [],
+                "query_count": len(queries) if args.store == "real" else 0,
             },
             "runs": [asdict(result) for result in results],
         }

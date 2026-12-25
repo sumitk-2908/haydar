@@ -111,7 +111,6 @@ def test_prepare_search_runs_phases_in_the_documented_order(
         "verify_rg",
         "store",
         "embed",
-        "stats",
         "query",
     ]
 

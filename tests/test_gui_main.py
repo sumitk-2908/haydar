@@ -40,19 +40,11 @@ def test_main_uninitialized_enters_gui_setup(
     mock_gui_application.assert_called_once_with(mock_config)
 
 
-def test_main_schema_mismatch_shows_dialog(mock_config, mock_show_error, mock_gui_application):
+def test_main_older_schema_reaches_recovery(mock_config, mock_show_error, mock_gui_application):
     mock_config.schema_version = CURRENT_SCHEMA_VERSION - 1
-    with pytest.raises(SystemExit) as exc:
-        main()
-    assert exc.value.code == 1
-    mock_show_error.assert_called_once()
-    title, msg = mock_show_error.call_args[0]
-    assert "Update Required" in title
-    # Recovery is in-app: a GUI user is never told to run the expert CLI.
-    assert "haydar-cli.exe" not in msg
-    assert "Rebuild index" in msg
-    assert "haydar.log" in msg
-    mock_gui_application.assert_not_called()
+    main()
+    mock_show_error.assert_not_called()
+    mock_gui_application.assert_called_once_with(mock_config)
 
 
 def test_main_future_schema_directs_to_the_newer_version(

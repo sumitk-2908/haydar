@@ -451,6 +451,7 @@ def test_uninstall_backs_up_before_it_deletes_when_removal_is_requested(
     from haydar.cli import app
 
     monkeypatch.setattr(cli_module, "HAYDAR_DIR", tmp_haydar)
+    cli_module.HaydarConfig(folders=[]).save()
     archived: list[tuple[str, str, str]] = []
     deleted: list[str] = []
     monkeypatch.setattr(
@@ -458,7 +459,15 @@ def test_uninstall_backs_up_before_it_deletes_when_removal_is_requested(
         lambda base, fmt, root, *a, **k: archived.append((str(base), fmt, str(root)))
         or f"{base}.zip",
     )
-    monkeypatch.setattr("shutil.rmtree", lambda path, *a, **k: deleted.append(str(path)))
+    original_rmdir = Path.rmdir
+
+    def record_rmdir(path):
+        if path == tmp_haydar:
+            deleted.append(str(path))
+            return
+        original_rmdir(path)
+
+    monkeypatch.setattr(Path, "rmdir", record_rmdir)
 
     result = CliRunner().invoke(app, ["uninstall", "--remove-data", "--yes"])
 
@@ -479,6 +488,8 @@ def test_uninstall_aborts_without_deleting_when_the_backup_fails(
 
     monkeypatch.setattr(cli_module, "HAYDAR_DIR", tmp_haydar)
 
+    cli_module.HaydarConfig(folders=[]).save()
+
     def failing_archive(*_args, **_kwargs):
         raise OSError("disk full")
 
@@ -491,6 +502,8 @@ def test_uninstall_aborts_without_deleting_when_the_backup_fails(
     result = CliRunner().invoke(app, ["uninstall", "--remove-data", "--yes"])
 
     assert result.exit_code == 1
+    assert (tmp_haydar / "config.json").is_file()
+    assert "disk full" in result.stdout
 
 
 def test_uninstall_dry_run_states_that_data_is_kept(tmp_haydar, monkeypatch):

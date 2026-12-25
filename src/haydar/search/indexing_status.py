@@ -44,16 +44,16 @@ def get_index_summary(*, is_indexing: bool = False) -> IndexSummary:
     """Return the cached indexed file count without exposing ``indexer/`` to UI."""
     import sqlite3
 
-    from haydar.config import DB_DIR
+    from haydar.search.generations import active_dir
 
-    db_path = DB_DIR / "haydar_cache.db"
+    db_path = active_dir() / "haydar_cache.db"
     if not db_path.is_file():
         return IndexSummary(indexed_file_count=0, is_indexing=is_indexing)
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             row = conn.execute(
-                "SELECT COUNT(*) FROM file_cache WHERE disposition IN ('indexed', 'empty')"
+                "SELECT COUNT(*) FROM file_cache WHERE disposition='indexed' AND chunk_count>0"
             ).fetchone()
             count = int(row[0]) if row else 0
         finally:
@@ -113,3 +113,39 @@ def describe(snapshot: IndexSnapshot, *, resumed: bool = False) -> str:
 def deferred_message(count: int) -> str:
     """Return the OCR-deferred notice for ``count`` images."""
     return f"{count} image{'s' if count != 1 else ''} are waiting for OCR."
+
+
+def health_details(config) -> str:
+    """Read only aggregate counters and the saved roots, without loading a model."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime
+
+    from haydar.search.generations import RepairRequired, active_dir, status
+
+    lines = [status(config)]
+    try:
+        path = active_dir() / "haydar_cache.db"
+        if path.is_file():
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                indexed, empty, deferred = db.execute(
+                    "SELECT count(*) FILTER (WHERE disposition='indexed' AND chunk_count>0), "
+                    "count(*) FILTER (WHERE disposition='empty' OR (disposition='indexed' AND chunk_count=0)), "
+                    "count(*) FILTER (WHERE disposition='ocr_deferred') FROM file_cache"
+                ).fetchone()
+                lines.append(f"{indexed} searchable, {empty} empty, {deferred} waiting for OCR")
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='coverage'").fetchone():
+                    row = db.execute("SELECT * FROM omissions").fetchone()
+                    if row:
+                        lines.append(f"Last scan skipped {row[0]} oversized, {row[1]} unsupported, "
+                                     f"{row[2]} excluded files and had {row[3]} read errors.")
+                    for root in config.roots():
+                        row = db.execute("SELECT scanned, incomplete FROM coverage WHERE root=?", (root,)).fetchone()
+                        when = datetime.fromtimestamp(row[0]).strftime("%Y-%m-%d %H:%M") if row and row[0] else "never"
+                        warning = " (unavailable or incomplete)" if row and row[1] else ""
+                        lines.append(f"{root} - last scanned {when}{warning}")
+                    return "\n".join(lines)
+    except (sqlite3.Error, OSError, ValueError, OverflowError, RepairRequired):
+        lines.append("Scan details unavailable. Retry or repair the index.")
+    lines.extend(f"{root} - no scan recorded" for root in config.roots())
+    return "\n".join(lines)

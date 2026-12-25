@@ -35,19 +35,16 @@ def test_cache_remove_many_and_clear(tmp_haydar):
         cache.close()
 
 
-def test_cache_rebuilds_on_corruption(tmp_haydar):
-    # Corrupt the DB file, then confirm FileCache recreates it.
+def test_cache_quarantines_proven_corruption(tmp_haydar):
+    import pytest
+
+    from haydar.indexer.cache import CacheWriteError
+
     cache = FileCache()
-    cache.set("C:/x.txt", 1.0, 1, "h", 1)
     cache.close()
-
-    db_path = cache.db_path
-    db_path.write_bytes(b"not a sqlite database")
-
-    cache2 = FileCache()  # _init_db should detect corruption and rebuild
-    try:
-        # Fresh table, usable again.
-        cache2.set("C:/y.txt", 2.0, 2, "h2", 1)
-        assert cache2.get("C:/y.txt") is not None
-    finally:
-        cache2.close()
+    path = cache.db_path
+    path.write_bytes(b"not a sqlite database")
+    with pytest.raises(CacheWriteError, match="quarantined"):
+        FileCache()
+    assert next(path.parent.glob("*.corrupt-*")).read_bytes() == b"not a sqlite database"
+    assert (path.parent / "pending.json").is_file()

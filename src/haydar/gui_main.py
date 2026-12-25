@@ -113,21 +113,6 @@ def main() -> None:
             )
             _show_error_dialog("Haydar Version Required", msg)
             sys.exit(1)
-        if schema_version < CURRENT_SCHEMA_VERSION:
-            logger.error(
-                "Database schema is stale (config version: %s, current: %s).",
-                schema_version,
-                CURRENT_SCHEMA_VERSION,
-            )
-            msg = (
-                "The search index format has changed and needs to be rebuilt.\n\n"
-                "Open Haydar settings and choose Rebuild index. Your files will "
-                "not be affected.\n\n"
-                f"Full log: {get_log_path()}"
-            )
-            _show_error_dialog("Haydar Update Required", msg)
-            sys.exit(1)
-
         from haydar.ui.application import run_gui_application
 
         run_gui_application(config)
@@ -150,4 +135,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    from multiprocessing import freeze_support
+
+    freeze_support()
     main()

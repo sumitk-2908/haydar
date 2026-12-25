@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import tempfile
+import zipfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -22,9 +23,26 @@ from haydar.config import (
     IMAGE_EXTENSIONS,
     TEXT_EXTENSIONS,
 )
+from haydar.indexer.supervisor import supervise
 from haydar.ocr import TesseractStatus, detect_tesseract
 
 logger = logging.getLogger(__name__)
+
+MAX_PAGES = 500
+MAX_TEXT = 4 * 1024 * 1024
+MAX_PIXELS = 24_000_000
+OCR_SECONDS = 12
+
+
+class _Parts(list[str]):
+    length = 0
+
+    def append(self, value: str) -> None:
+        self.length += len(value) + 1
+        if self.length > MAX_TEXT:
+            raise ValueError("Expanded document exceeds the text budget")
+        super().append(value)
+
 
 
 class Disposition(Enum):
@@ -127,17 +145,17 @@ def _extract_pdf(filepath: Path) -> ExtractedContent | None:
         reader = pypdf.PdfReader(filepath)
         if reader.is_encrypted:
             try:
-                reader.decrypt("")
+                if not reader.decrypt(""):
+                    return None
             except Exception:
                 logger.warning(f"Failed to decrypt PDF (empty password failed): {filepath}")
                 return None
 
-        text_parts = []
+        if len(reader.pages) > MAX_PAGES:
+            return None
+        text_parts = _Parts()
         for page in reader.pages:
-            try:
-                text_parts.append(page.extract_text(extraction_mode="layout") or "")
-            except Exception as e:
-                logger.warning(f"Failed to extract text from a page in {filepath}: {e}")
+            text_parts.append(page.extract_text(extraction_mode="layout") or "")
 
         return ExtractedContent(
             text="\n".join(text_parts),
@@ -150,8 +168,11 @@ def _extract_pdf(filepath: Path) -> ExtractedContent | None:
 
 def _extract_docx(filepath: Path) -> ExtractedContent | None:
     try:
+        with zipfile.ZipFile(filepath) as archive:
+            if sum(entry.file_size for entry in archive.infolist()) > 64 << 20:
+                return None
         doc = docx.Document(str(filepath))
-        text_parts = []
+        text_parts = _Parts()
 
         # Headers
         for section in doc.sections:
@@ -188,7 +209,10 @@ def _extract_docx(filepath: Path) -> ExtractedContent | None:
 
 def _extract_text(filepath: Path) -> ExtractedContent | None:
     try:
-        raw = filepath.read_bytes()
+        with filepath.open("rb") as stream:
+            raw = stream.read(MAX_TEXT * 4 + 1)
+        if len(raw) > MAX_TEXT * 4:
+            return None
         sample = raw[:10240]
         result = chardet.detect(sample)
         encoding = result['encoding']
@@ -222,10 +246,15 @@ def _extract_image(filepath: Path) -> ExtractionOutcome:
     engine_version = f"tesseract-{info.version}" if info.version else "tesseract"
     try:
         import pytesseract
+        from PIL import Image
+
+        with Image.open(filepath) as image:
+            if image.width * image.height > MAX_PIXELS:
+                return ExtractionOutcome(Disposition.TOO_LARGE, detail="Image exceeds pixel budget")
 
         if info.path:
             pytesseract.pytesseract.tesseract_cmd = info.path
-        text = pytesseract.image_to_string(str(filepath), lang="eng")
+        text = pytesseract.image_to_string(str(filepath), lang="eng", timeout=OCR_SECONDS)
     except pytesseract.TesseractNotFoundError:
         logger.warning("Tesseract OCR engine became unavailable during extraction.")
         return ExtractionOutcome(
@@ -239,6 +268,8 @@ def _extract_image(filepath: Path) -> ExtractionOutcome:
             ocr_engine_version=engine_version,
         )
 
+    if len(text) > MAX_TEXT:
+        return ExtractionOutcome(Disposition.TOO_LARGE)
     if not text.strip():
         # OCR ran and genuinely found nothing. That is a finished result, and it
         # is tagged with the engine version so an upgrade can revisit it.
@@ -308,22 +339,28 @@ def extract(
         cache_path = CACHE_DIR / f"{file_hash}.txt"
         if cache_path.exists() and not (refresh_ocr and is_image):
             try:
+                if cache_path.stat().st_size > 4 * MAX_TEXT + 1024:
+                    raise ValueError("Oversized cached text")
                 checksum, engine, data = cache_path.read_bytes().split(b"\n", 2)
-                if hashlib.sha256(data).hexdigest().encode() == checksum:
+                text = data.decode()
+                if hashlib.sha256(data).hexdigest().encode() == checksum and len(text) <= MAX_TEXT:
                     return ExtractionOutcome(
                         disposition=Disposition.CONTENT,
-                        content=ExtractedContent(text=data.decode(), metadata={"cached": True}),
+                        content=ExtractedContent(text=text, metadata={"cached": True}),
                         ocr_engine_version=engine.decode(),
                     )
             except (OSError, ValueError):
                 logger.debug("Ignoring unreadable extraction cache for %s", filepath)
 
-    if is_image:
-        outcome = _extract_image(filepath)
-    elif ext == ".pdf":
-        outcome = _wrap(_extract_pdf(filepath))
-    elif ext == ".docx":
-        outcome = _wrap(_extract_docx(filepath))
+    if is_image or ext in {".pdf", ".docx"}:
+        try:
+            if is_image:
+                outcome = supervise(_extract_image, filepath)
+            else:
+                parser = _extract_pdf if ext == ".pdf" else _extract_docx
+                outcome = _wrap(supervise(parser, filepath))
+        except (OSError, RuntimeError, ValueError) as exc:
+            return ExtractionOutcome(Disposition.TRANSIENT_ERROR, detail=str(exc))
     elif ext in TEXT_EXTENSIONS or ext in CODE_EXTENSIONS:
         outcome = _wrap(_extract_text(filepath))
     else:
@@ -345,6 +382,8 @@ def _wrap(result: ExtractedContent | None) -> ExtractionOutcome:
     """Adapt a legacy ``None``-on-failure extractor to a typed outcome."""
     if result is None:
         return ExtractionOutcome(disposition=Disposition.PERMANENT_ERROR)
+    if len(result.text) > MAX_TEXT:
+        return ExtractionOutcome(Disposition.TOO_LARGE)
     if not result.text.strip():
         return ExtractionOutcome(disposition=Disposition.EMPTY, content=result)
     return ExtractionOutcome(disposition=Disposition.CONTENT, content=result)

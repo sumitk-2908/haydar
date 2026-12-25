@@ -39,11 +39,20 @@ from haydar.config import (
     redirected,
 )
 from haydar.indexer.cache import CacheEntry, CacheWriteError, FileCache
+from haydar.indexer.chunking import windows
 from haydar.indexer.extractors import (
     Disposition,
     extract,
     extraction_hash,
     file_identity,
+)
+from haydar.indexer.supervisor import cancelled
+from haydar.search.generations import (
+    active_config,
+    active_dir,
+    building,
+    journal,
+    register_initial,
 )
 from haydar.search.store import VectorStore
 
@@ -73,7 +82,18 @@ _FAST_TEXT_EXTENSIONS = frozenset({
 })
 
 # How long cancel waits for in-flight extraction before abandoning results.
-CANCEL_DRAIN_SECONDS = 5.0
+CANCEL_DRAIN_SECONDS = 0.5
+
+
+class WriteOutcome(Enum):
+    APPLIED = "applied"
+    EMPTY = "empty"
+    DEFERRED = "deferred"
+    RETRYABLE = "retryable"
+    PERMANENT = "permanent"
+
+    def __bool__(self):
+        return self is WriteOutcome.APPLIED
 
 
 class JobKind(Enum):
@@ -126,6 +146,8 @@ class IndexSnapshot:
     current_path: str = ""
     elapsed_seconds: float = 0.0
     discovery_complete: bool = False
+    covered_roots: tuple[str, ...] = ()
+    unavailable_roots: tuple[str, ...] = ()
     error_message: str = ""
 
     @property
@@ -252,7 +274,7 @@ def _scope_stamp(config: HaydarConfig) -> str:
 
 
 def maintenance_due(config: HaydarConfig) -> bool:
-    from haydar.config import DB_DIR
+    DB_DIR = active_dir()
 
     try:
         return (DB_DIR / "verified-scope").read_text() != _scope_stamp(config)
@@ -271,7 +293,7 @@ def _serialized(method):
         with _writer:
             if self._closed:
                 raise RuntimeError("Indexing engine is closed.")
-            self.config.check_revision()
+            self._preferences.check_revision()
             return method(self, *args, **kwargs)
 
     return write
@@ -284,11 +306,14 @@ class IndexingEngine:
         allow_download: bool = False,
         store: VectorStore | None = None,
     ):
-        self.config = config
+        self._preferences = config
+        self.config = active_config(config)
         self._allow_download = allow_download
         self._store: VectorStore | None = store
         self.cache = FileCache()
         self._closed = False
+        self._unsupported = self._excluded = 0
+        self._coverage: dict[str, bool] = {}
 
     @property
     def store(self) -> VectorStore:
@@ -404,10 +429,14 @@ class IndexingEngine:
 
         for folder_path in self.config.roots():
             folder = Path(folder_path)
+            self._coverage[folder_path] = False
             if not folder.is_dir() or redirected(folder) or is_excluded(folder, self.config.excluded_patterns):
                 continue
 
-            def _on_error(exc):
+            self._coverage[folder_path] = True
+
+            def _on_error(exc, current_root=folder_path):
+                self._coverage[current_root] = False
                 logger.debug("Skipping inaccessible path: %s", exc.filename)
 
             for root, dirs, files in os.walk(folder, onerror=_on_error):
@@ -438,15 +467,21 @@ class IndexingEngine:
                     filepath = Path(root) / file
                     ext = filepath.suffix.lower()
                     if ext not in extensions:
+                        self._unsupported += 1
                         continue
                     if is_excluded(filepath, self.config.excluded_patterns):
+                        self._excluded += 1
                         continue
 
                     try:
                         file_stat = filepath.stat()
                     except OSError:
+                        self._coverage[folder_path] = False
                         continue
-                    if not filepath.is_file() or redirected(filepath):
+                    if not filepath.is_file():
+                        self._coverage[folder_path] = False
+                        continue
+                    if redirected(filepath):
                         continue
 
                     abs_path = str(filepath.absolute())
@@ -523,7 +558,11 @@ class IndexingEngine:
                     detail="cancelled", mtime=discovered.mtime, size=discovered.size,
                 )
 
-            outcome = extract(filepath, file_hash=file_hash, refresh_ocr=refresh_ocr)
+            token = cancelled.set(lambda: bool(control and control.should_stop))
+            try:
+                outcome = extract(filepath, file_hash=file_hash, refresh_ocr=refresh_ocr)
+            finally:
+                cancelled.reset(token)
             current = filepath.stat()
             if (before != file_identity(filepath) or discovered.size != current.st_size
                     or discovered.mtime != current.st_mtime):
@@ -542,8 +581,15 @@ class IndexingEngine:
                     mtime=discovered.mtime, size=discovered.size,
                 )
 
+            size, overlap = config.chunk_size, config.chunk_overlap
+            limit = getattr(self._store, "content_limit", None)
+            offsets = None
+            if isinstance(limit, int):
+                offsets = self._store.offsets
+                if size > limit:
+                    size, overlap = limit, min(limit-1, round(limit * overlap / size))
             chunks = self._chunk_text(
-                outcome.text, config.chunk_size, config.chunk_overlap
+                outcome.text, size, overlap, offsets, stop=lambda: control and control.should_stop
             )
             return ExtractionResult(
                 filepath_str, file_hash, chunks,
@@ -551,6 +597,8 @@ class IndexingEngine:
                 ocr_engine_version=outcome.ocr_engine_version,
                 mtime=discovered.mtime, size=discovered.size,
             )
+        except InterruptedError:
+            return ExtractionResult(filepath_str, None, [], Disposition.TRANSIENT_ERROR, detail="cancelled")
         except Exception as e:
             return ExtractionResult(
                 filepath_str, None, [], Disposition.PERMANENT_ERROR,
@@ -563,9 +611,9 @@ class IndexingEngine:
     @_serialized
     def purge_scope(self) -> None:
         """A missing or mismatched success stamp keeps cleanup pending after crashes."""
-        from haydar.config import DB_DIR
+        DB_DIR = active_dir()
 
-        with self._acquire_index_lock(blocking=True):
+        with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, ["scope"]):
             (DB_DIR / "verified-scope").unlink(missing_ok=True)
             if (DB_DIR / "chroma.sqlite3").exists():
                 self.store.purge_scope(self.config)
@@ -584,6 +632,7 @@ class IndexingEngine:
         progress_callback: Callable[[int, int], None] | None = None,
         only_extensions: frozenset[str] | None = None,
         ocr_version: str = "",
+        authoritative: bool = False,
         run_id: str | None = None,
     ) -> IndexSnapshot:
         """Execute one indexing run and return how it ended.
@@ -592,6 +641,11 @@ class IndexingEngine:
         never have to infer "was this cancelled?" from a stats dictionary.
         """
         control = control or JobControl()
+        if kind is JobKind.REBUILD and not building():
+            from haydar.search.generations import rebuild
+
+            return rebuild(self._preferences, control=control, progress_callback=progress_callback,
+                           on_snapshot=on_snapshot)
         snapshot = IndexSnapshot(
             run_id=run_id or secrets.token_hex(4), kind=kind, phase=JobPhase.STARTING
         )
@@ -629,7 +683,8 @@ class IndexingEngine:
         log.info("Starting %s index run.", kind.value)
         from haydar.indexer.extractors import prune_extraction_cache
 
-        prune_extraction_cache()
+        if not building():
+            prune_extraction_cache()
 
         try:
             generation = self.cache.next_generation()
@@ -639,6 +694,8 @@ class IndexingEngine:
             emit(JobPhase.FAILED)
             return snapshot
 
+        self._coverage.clear()
+        self._unsupported = self._excluded = 0
         batch = _Batch(self.config)
         max_workers = min(MAX_EXTRACTION_WORKERS, max(1, os.cpu_count() or 1))
         submission_window = max_workers * 4
@@ -650,7 +707,25 @@ class IndexingEngine:
             emit(JobPhase.DISCOVERING)
             stamp = _scope_stamp(self.config)
             full = kind in (JobKind.INITIAL, JobKind.REBUILD) and not only_extensions
-            cleanup = full and (maintenance_due(self.config) or self.cache.needs_verification())
+            pending_write = self.cache.db_path.parent / "pending.json"
+            if full and pending_write.exists() and not control.should_stop:
+                import json
+
+                paths = json.loads(pending_write.read_text(encoding="utf-8")).get("paths")
+                if not paths or any(not Path(path).is_absolute() or not self.config.allows(
+                    Path(path), available=False
+                ) for path in paths):
+                    raise CacheWriteError("Incomplete write. Run Repair or reindex --yes.")
+                # Invalidate only the interrupted batch. Repeating either side is safe.
+                if any(not Path(path).parent.is_dir() for path in paths):
+                    raise CacheWriteError("Reconnect interrupted folders before repair.")
+                self.store.delete_by_filepaths(paths)
+                self.cache.remove_many(paths)
+                pending_write.unlink()
+            reconcile = full or (kind is JobKind.INCREMENTAL and authoritative and not only_extensions)
+            cleanup = reconcile and not building() and (
+                maintenance_due(self.config) or self.cache.needs_verification()
+            )
             if cleanup and not control.should_stop:
                 self.purge_scope()
                 if self.cache.needs_verification():
@@ -682,9 +757,8 @@ class IndexingEngine:
                 on_skipped_unchanged=note_skipped,
             )
 
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=max_workers
-            ) as executor:
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+            try:
                 pending: set[concurrent.futures.Future] = set()
                 discovery_exhausted = False
 
@@ -700,6 +774,9 @@ class IndexingEngine:
                             discovery_exhausted = True
                             snapshot.discovery_complete = True
                             break
+                        # Open on the writer thread, in the active generation context.
+                        if self._store is None:
+                            _ = self.store
                         pending.add(
                             executor.submit(
                                 self._extract_worker,
@@ -772,6 +849,9 @@ class IndexingEngine:
 
                     emit(JobPhase.EXTRACTING)
 
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+
             if batch.pending:
                 emit(JobPhase.COMMITTING)
                 self._flush(batch, snapshot, generation)
@@ -788,15 +868,33 @@ class IndexingEngine:
 
             # Reconciliation only after a discovery pass that actually finished.
             # Anything else never proved a file was gone.
-            if snapshot.discovery_complete and kind in (JobKind.INITIAL, JobKind.REBUILD):
+            snapshot.covered_roots = tuple(
+                root for root, ok in self._coverage.items() if ok and Path(root).is_dir()
+            )
+            snapshot.unavailable_roots = tuple(
+                root for root in self._coverage if root not in snapshot.covered_roots
+            )
+            if snapshot.discovery_complete and reconcile:
                 emit(JobPhase.RECONCILING)
                 self._reconcile(generation, snapshot)
-                if full and (cleanup or snapshot.deleted or force):
+                self.cache.record_scan(snapshot, self._unsupported, self._excluded)
+                if not building() and (cleanup or snapshot.deleted or force):
                     self.cache.prune_unused_text()
-                if (full and not snapshot.errors and not self.cache.needs_verification()
+                if (not snapshot.unavailable_roots and not snapshot.errors and not self.cache.needs_verification()
                         and stamp == _scope_stamp(self.config)):
                     (self.cache.db_path.parent / "verified-scope").write_text(stamp)
 
+            if snapshot.unavailable_roots:
+                snapshot.discovery_complete = False
+                snapshot.error_message = "Unavailable or incomplete folders: " + ", ".join(snapshot.unavailable_roots)
+            elif snapshot.errors:
+                snapshot.error_message = f"Could not read {snapshot.errors} file(s). Check permissions and retry."
+            if snapshot.error_message:
+                snapshot.outcome = JobOutcome.FAILED
+                emit(JobPhase.FAILED)
+                return snapshot
+            if full and (self.cache.db_path.parent / "chroma.sqlite3").is_file():
+                register_initial(self.config, self.store)
             snapshot.outcome = JobOutcome.COMPLETE
             emit(JobPhase.COMPLETE)
             return snapshot
@@ -900,8 +998,12 @@ class IndexingEngine:
 
         if disposition is Disposition.TOO_LARGE:
             snapshot.skipped_size += 1
+            if self.cache.get(result.filepath):
+                batch.add_cache_only(CacheEntry(result.filepath, result.mtime, result.size, None, 0, "too_large"))
             return False
         if disposition is Disposition.UNSUPPORTED:
+            if self.cache.get(result.filepath):
+                batch.add_cache_only(CacheEntry(result.filepath, result.mtime, result.size, None, 0, "unsupported"))
             snapshot.skipped_unsupported += 1
             return False
         if disposition is Disposition.OCR_DEFERRED:
@@ -942,16 +1044,14 @@ class IndexingEngine:
         if not batch.pending:
             return
 
+        count = batch.max_chunks
         payload = batch.take()
-        with self._acquire_index_lock(blocking=True):
+        with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, payload.deletions):
             if payload.deletions:
                 self.store.delete_by_filepaths(payload.deletions)
             if payload.ids:
-                self.store.add_documents(
-                    ids=payload.ids,
-                    documents=payload.documents,
-                    metadatas=payload.metadatas,
-                )
+                self._write_vectors(payload.ids, payload.documents, payload.metadatas,
+                                    count, batch.max_bytes)
             # Raises CacheWriteError on failure; the run then fails rather than
             # reporting files as committed when their record did not persist.
             self.cache.set_many(payload.cache_entries, generation=generation)
@@ -962,14 +1062,29 @@ class IndexingEngine:
 
     def _reconcile(self, generation: int, snapshot: IndexSnapshot) -> None:
         """Remove entries for files that are gone, after a proven-complete crawl."""
-        stale = self.cache.stale_filepaths(generation, [r for r in self.config.roots() if Path(r).is_dir()])
-        if not stale:
-            return
-        logger.info("Removing %d deleted files from the index.", len(stale))
-        with self._acquire_index_lock(blocking=True):
-            self.store.delete_by_filepaths(stale)
-            self.cache.remove_many(stale)
-        snapshot.deleted = len(stale)
+        for stale in self.cache.stale_pages(generation, snapshot.covered_roots):
+            with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, stale):
+                self.store.delete_by_filepaths(stale)
+                self.cache.remove_many(stale)
+            snapshot.deleted += len(stale)
+
+    def _write_vectors(self, ids, documents, metadatas, count, byte_limit):
+        """Slice backend requests within a single journalled file transaction."""
+        start = 0
+        while start < len(ids):
+            end = start
+            used = 0
+            while end < min(start + count, len(ids)):
+                size = len(documents[end].encode())
+                if used + size > byte_limit:
+                    if end == start:
+                        raise ValueError("One chunk exceeds the embedding byte budget")
+                    break
+                used += size
+                end += 1
+            self.store.add_documents(ids=ids[start:end], documents=documents[start:end],
+                                     metadatas=metadatas[start:end])
+            start = end
 
     # -- compatibility surface --------------------------------------------
 
@@ -997,69 +1112,67 @@ class IndexingEngine:
         return snapshot.to_stats()
 
     @_serialized
-    def index_file(self, filepath: Path) -> bool:
+    def index_file(self, filepath: Path) -> WriteOutcome:
         """Index or re-index a single file (watcher path)."""
         self.config.refresh_scope()
-        if not self.config.allows(filepath):
-            return False
+        if not self.config.allows(filepath, available=False):
+            return WriteOutcome.PERMANENT
 
+        if not self.config.allows(filepath):
+            return WriteOutcome.RETRYABLE
         ext = filepath.suffix.lower()
         if ext not in ALL_INDEXABLE_EXTENSIONS:
-            return False
+            return WriteOutcome.PERMANENT
 
         try:
             file_stat = filepath.stat()
             discovered = DiscoveredFile(
                 path=filepath, mtime=file_stat.st_mtime, size=file_stat.st_size
             )
+            _ = self.store
             result = self._extract_worker(discovered, self.config, force=True)
             if result.disposition is Disposition.OCR_DEFERRED:
-                with self._acquire_index_lock(blocking=True):
+                with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, [str(filepath)]):
+                    self.store.delete_by_filepath(str(filepath.absolute()))
                     self.cache.set(
                         str(filepath.absolute()), result.mtime, result.size,
                         result.file_hash, 0, disposition="ocr_deferred",
                         ocr_engine_version=result.ocr_engine_version,
                     )
-                return False
+                return WriteOutcome.DEFERRED
+            if result.disposition is Disposition.TRANSIENT_ERROR:
+                return WriteOutcome.RETRYABLE
             if result.disposition not in (Disposition.CONTENT, Disposition.EMPTY):
-                return False
+                self.remove_file(filepath)
+                return WriteOutcome.PERMANENT
 
             abs_path = str(filepath.absolute())
             ids, documents, metadatas = _build_chunk_payload(
                 abs_path, result, result.mtime
             )
 
-            with self._acquire_index_lock(blocking=True):
+            with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, [abs_path]):
                 self.store.delete_by_filepath(abs_path)
-                batch_size = 100
-                for i in range(0, len(ids), batch_size):
-                    self.store.add_documents(
-                        ids=ids[i:i + batch_size],
-                        documents=documents[i:i + batch_size],
-                        metadatas=metadatas[i:i + batch_size],
-                    )
+                limits = _Batch(self.config)
+                self._write_vectors(ids, documents, metadatas, limits.max_chunks, limits.max_bytes)
                 self.cache.set(
                     abs_path, result.mtime, result.size, result.file_hash, len(ids),
                     disposition="indexed" if ids else "empty",
                     ocr_engine_version=result.ocr_engine_version,
                 )
-            return bool(ids)
+            return WriteOutcome.APPLIED if ids else WriteOutcome.EMPTY
         except Exception:
             logger.exception("Could not index %s", filepath)
-            return False
+            return WriteOutcome.RETRYABLE
 
     @_serialized
-    def remove_file(self, filepath: Path) -> None:
+    def remove_file(self, filepath: Path) -> WriteOutcome:
         """Remove a file from the index."""
         abs_path = str(filepath.absolute())
-        try:
-            with self._acquire_index_lock(blocking=True):
-                self.store.delete_by_filepath(abs_path)
-                self.cache.remove(abs_path)
-        except RuntimeError:
-            logger.warning("Deferred removal of %s: indexing busy.", abs_path)
-        except CacheWriteError:
-            logger.exception("Could not remove the cache row for %s", abs_path)
+        with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, [abs_path]):
+            self.store.delete_by_filepath(abs_path)
+            self.cache.remove(abs_path)
+        return WriteOutcome.APPLIED
 
     @staticmethod
     def estimate_unindexed_count(
@@ -1126,43 +1239,7 @@ class IndexingEngine:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    @staticmethod
-    def _chunk_text(text: str, chunk_size: int, overlap: int) -> list[dict]:
-        """Split text into overlapping word chunks, retaining original offsets."""
-        import re
-        if type(chunk_size) is not int or type(overlap) is not int or not 0 <= overlap < chunk_size:
-            raise ValueError("chunk_overlap must be nonnegative and smaller than chunk_size")
-        word_spans = [(m.start(), m.end(), m.group()) for m in re.finditer(r'\S+', text)]
-        chunks = []
-
-        if not word_spans:
-            return chunks
-
-        i = 0
-        while i < len(word_spans):
-            end_idx = min(i + chunk_size, len(word_spans))
-            chunk_words = word_spans[i:end_idx]
-
-            # Drop only a negligible trailing remainder; keep short file tails
-            # so the end of a multi-chunk file isn't silently unindexed.
-            if len(chunk_words) < 5 and chunks:
-                break
-
-            start_char = chunk_words[0][0]
-            end_char = chunk_words[-1][1]
-
-            chunks.append({
-                "text": text[start_char:end_char],
-                "start_char": start_char,
-                "end_char": end_char
-            })
-
-            if end_idx == len(word_spans):
-                break
-
-            i += (chunk_size - overlap)
-
-        return chunks
+    _chunk_text = staticmethod(windows)
 
     @staticmethod
     def _compute_hash(filepath: Path) -> str:
@@ -1211,18 +1288,17 @@ class _Batch:
         return bool(self.ids or self.deletions or self.cache_entries)
 
     def should_flush(self) -> bool:
-        # Either bound triggers a flush: a handful of very large documents can
-        # exceed the memory ceiling long before the chunk count does.
-        return len(self.ids) >= self.max_chunks or self._batch_bytes >= self.max_bytes
+        # Empty and deferred files use cache rows without contributing chunks.
+        return (len(self.cache_entries) >= 256 or len(self.ids) >= self.max_chunks
+                or self._batch_bytes >= self.max_bytes)
 
     def would_exceed(self, result: ExtractionResult) -> bool:
         """Whether adding this file to the current batch would cross a bound.
 
-        A file's chunks and its cache row must commit together, so a file is
-        never split across batches. Instead the batch is flushed first, which
-        keeps every batch within the bound unless one single file exceeds it.
+        Oversized files get their own transaction. The writer splits the
+        vector requests and commits the cache row only after the final slice.
         """
-        if not self.ids:
+        if not self.pending:
             return False
         added_chunks = len(result.chunks)
         added_bytes = sum(
@@ -1234,6 +1310,7 @@ class _Batch:
         )
 
     def add_cache_only(self, entry: CacheEntry) -> None:
+        self.deletions.append(entry.filepath)
         self.cache_entries.append(entry)
 
     def add_file(self, result: ExtractionResult, run_id: str) -> None:

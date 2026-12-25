@@ -52,7 +52,7 @@ def prefers_reduced_motion() -> bool:
         return True
     if sys.platform == "win32":
         try:
-            enabled = ctypes.c_bool(True)
+            enabled = ctypes.c_int(1)
             ctypes.windll.user32.SystemParametersInfoW(
                 0x1042, 0, ctypes.byref(enabled), 0  # SPI_GETCLIENTAREAANIMATION
             )

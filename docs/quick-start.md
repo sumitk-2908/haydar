@@ -4,9 +4,11 @@
 
 [Install Haydar or extract the portable ZIP](installation.md#download-and-run), then run `haydar.exe`.
 
-1. Open **Folders to search** to review the selection. On a fresh profile, Haydar selects **Documents** if it can find it. You can include Desktop, Downloads or another folder.
-2. Haydar checks keyword search, downloads the embedding model if needed, indexes the selected files and warms up search. The floating window opens after this initial setup finishes.
+1. Review **Folders to search** and select at least one folder. On a fresh profile, Haydar selects **Documents** if it can find it. You can include Desktop, Downloads or another folder.
+2. Choose **Start indexing**. Haydar checks keyword search, downloads the embedding model if needed, indexes the selected files and warms up search. The floating window opens after this initial setup finishes.
 3. To stop during indexing, select **Pause** and wait for **Setup paused**. Choose **Resume Setup** to continue, or **Close** and resume on the next launch. Completed batches stay on disk.
+
+A cancelled or paused first index waits for **Resume Setup**. If setup fails, **Retry** repeats the failed stage. For an incompatible or damaged index, choose **Repair / Rebuild**. Keep the selected drives connected during repair. [Index recovery](configuration.md#index-recovery) explains space requirements and how to restore a previous index.
 
 After setup, the background watcher picks up changes while Haydar is running. Open **Settings → Folders** to change the selection. **Save changes** schedules another crawl.
 

@@ -24,7 +24,8 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from haydar.config import DB_DIR, HaydarConfig, contains
+from haydar.config import HaydarConfig, contains
+from haydar.search.generations import active_dir
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,11 @@ class FileCache:
     """SQLite cache of per-file processing state, keyed by absolute path."""
 
     def __init__(self) -> None:
-        self.db_path = DB_DIR / "haydar_cache.db"
+        from haydar.search.generations import interrupted, manifest
+
+        self.db_path = active_dir() / "haydar_cache.db"
+        if not self.db_path.exists() and (manifest() or interrupted(self.db_path.parent)):
+            raise CacheWriteError("The file cache is missing. Run Repair or reindex --yes.")
         self._conn: sqlite3.Connection | None = None
         # One connection is shared across extraction threads, so writes are
         # serialized here rather than relying on SQLite's own locking.
@@ -96,7 +101,7 @@ class FileCache:
 
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            DB_DIR.mkdir(parents=True, exist_ok=True)
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
             if not self._release.alive:
                 raise RuntimeError("Cache is closed.")
             self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -110,18 +115,20 @@ class FileCache:
     def _init_db(self) -> None:
         try:
             self._create_schema()
-        except sqlite3.DatabaseError as e:
-            logger.warning(
-                "Cache database is corrupted or inaccessible: %s. Rebuilding...", e
-            )
+        except sqlite3.DatabaseError as exc:
             if self._conn:
-                with contextlib.suppress(sqlite3.Error):
-                    self._conn.close()
+                self._conn.close()
                 self._conn = None
-            if self.db_path.exists():
-                with contextlib.suppress(OSError):
-                    self.db_path.unlink()
-            self._create_schema()
+            code = getattr(exc, "sqlite_errorcode", 0) & 255
+            if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                import uuid
+
+                quarantine = self.db_path.with_suffix(f".corrupt-{uuid.uuid4().hex}")
+                self.db_path.rename(quarantine)
+                from haydar.search.generations import _atomic
+                _atomic(self.db_path.parent / "pending.json", {"corrupt": quarantine.name})
+                raise CacheWriteError("Corrupt cache quarantined. Run Repair or reindex --yes.") from exc
+            raise CacheWriteError(f"Cannot open the index cache: {exc}") from exc
 
     def _create_schema(self) -> None:
         conn = self._get_conn()
@@ -214,30 +221,26 @@ class FileCache:
             except sqlite3.Error as exc:
                 raise CacheWriteError(f"Could not record crawl generation: {exc}") from exc
 
-    def stale_filepaths(self, generation: int, roots: Sequence[str]) -> list[str]:
-        """Return cached paths under ``roots`` not seen in ``generation``.
-
-        Only ever called after a *complete* discovery pass. After a cancelled or
-        failed crawl, absence was never proven, so callers must not reconcile.
-        """
+    def stale_pages(self, generation: int, roots: Sequence[str]) -> Iterator[list[str]]:
+        """Keyset paging remains stable while the caller deletes each returned page."""
         if not roots:
-            return []
+            return
+        after = ""
         try:
-            cur = self._get_conn().execute(
-                "SELECT filepath FROM file_cache "
-                "WHERE seen_generation IS NULL OR seen_generation < ?",
-                (generation,),
-            )
+            while rows := self._get_conn().execute(
+                "SELECT filepath FROM file_cache WHERE filepath > ? AND "
+                "(seen_generation IS NULL OR seen_generation < ?) ORDER BY filepath LIMIT 256",
+                (after, generation),
+            ).fetchall():
+                after = rows[-1][0]
+                page = [row[0] for row in rows if any(contains(root, row[0]) for root in roots)]
+                if page:
+                    yield page
         except sqlite3.Error as e:
-            logger.debug("Cache generation read error: %s", e)
-            return []
+            raise CacheWriteError(f"Cannot reconcile the index: {e}") from e
 
-        stale = []
-        for row in cur.fetchall():
-            path = row[0]
-            if any(contains(root, path) for root in roots):
-                stale.append(path)
-        return stale
+    def stale_filepaths(self, generation: int, roots: Sequence[str]) -> list[str]:
+        return [path for page in self.stale_pages(generation, roots) for path in page]
 
     # -- reads -------------------------------------------------------------
 
@@ -373,6 +376,26 @@ class FileCache:
         except sqlite3.Error as e:
             logger.debug("Cache newest-mtime read error: %s", e)
             return None
+
+    def record_scan(self, snapshot, unsupported: int, excluded: int) -> None:
+        """Keep the last successful enumeration even if the drive goes offline."""
+        import time
+
+        db = self._get_conn()
+        with self._write_lock, db:
+            db.execute("CREATE TABLE IF NOT EXISTS coverage "
+                       "(root TEXT PRIMARY KEY, scanned REAL, incomplete INTEGER)")
+            db.execute("CREATE TABLE IF NOT EXISTS omissions "
+                       "(oversize INTEGER, unsupported INTEGER, excluded INTEGER, errors INTEGER)")
+            db.execute("DELETE FROM omissions")
+            db.execute("INSERT INTO omissions VALUES (?, ?, ?, ?)",
+                       (snapshot.skipped_size, unsupported + snapshot.skipped_unsupported,
+                        excluded, snapshot.errors))
+            for root in snapshot.covered_roots:
+                db.execute("INSERT OR REPLACE INTO coverage VALUES (?, ?, 0)", (root, time.time()))
+            for root in snapshot.unavailable_roots:
+                db.execute("INSERT INTO coverage VALUES (?, NULL, 1) "
+                           "ON CONFLICT(root) DO UPDATE SET incomplete=1", (root,))
 
     def count_by_disposition(self) -> dict[str, int]:
         try:

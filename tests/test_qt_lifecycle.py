@@ -153,6 +153,12 @@ def test_handoff_disables_quit_on_last_window_closed_so_tool_window_survives(
         pause_requested = Signal()
         pause_exit_requested = Signal()
         resume_requested = Signal()
+        cancelled = Signal()
+        retry_requested = Signal(str)
+        repair_requested = Signal()
+
+        def review_folders(self):
+            pass
 
     app = QApplication.instance()
     previous_setting = app.quitOnLastWindowClosed()
@@ -579,3 +585,101 @@ def test_ui_modules_do_not_import_indexer_internals():
                 offenders.append(f"{path.name}: {module}")
 
     assert offenders == []
+
+
+def test_review_rejects_empty_and_failed_save(qtbot, tmp_haydar, tmp_path, monkeypatch):
+    from haydar.ui import onboarding
+
+    monkeypatch.setattr(onboarding, "get_documents_folder", lambda: None)
+    monkeypatch.setattr(onboarding, "get_optional_default_folders", lambda: [])
+    config = HaydarConfig(folders=[])
+    window = onboarding.SetupWindow(config, auto_start=False)
+    qtbot.addWidget(window)
+    window.review_folders()
+    window._accept_folders()
+    assert "at least one" in window.status_label.text()
+    assert window.setup_thread is None
+    window._add_folder_row("My folder", tmp_path, True)
+    monkeypatch.setattr(config, "save", MagicMock(side_effect=OSError("Disk full")))
+    window._accept_folders()
+    assert "Disk full" in window.status_label.text()
+    assert window.setup_thread is None and config.folders == []
+
+
+def test_cancelled_resume_warmup_failure_and_retry(qtbot, tmp_haydar, monkeypatch):
+    config = _ready_config(initial_index_state="cancelled")
+    watcher = MagicMock()
+    service = _service(config, watcher)
+    service.warmup_search = MagicMock(side_effect=[RuntimeError("model unavailable"), None])
+    search = MagicMock()
+    search.index_band = None
+    monkeypatch.setattr("haydar.ui.application.create_search_window", lambda *args, **kw: search)
+    ctrl = GuiApplicationController(QApplication.instance(), config, service=service)
+    ctrl.start()
+    setup = ctrl.setup_window
+    qtbot.addWidget(setup)
+    assert setup._mode == "paused" and not service.jobs.is_running
+    setup.resume_button.click()
+    qtbot.waitUntil(lambda: setup._mode == "error", timeout=5000)
+    assert ctrl.search_window is None and "model unavailable" in setup.failure_message
+    setup.retry_button.click()
+    qtbot.waitUntil(lambda: ctrl.search_window is search, timeout=5000)
+    watcher.start.assert_called_once()
+    assert service.warmup_search.call_count == 2
+    ctrl.shutdown()
+
+
+@pytest.mark.parametrize("stage", ["review", "search"])
+def test_quit_terminates_qt_process(tmp_path, stage):
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import sys
+import threading
+from unittest.mock import MagicMock, patch
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from haydar.config import HaydarConfig
+from haydar.ui.application import GuiApplicationController
+from haydar.ui.window import SearchWindow
+
+app = QApplication([])
+config = HaydarConfig(folders=[], folders_configured=True)
+controller = GuiApplicationController(app, config)
+controller._setup_tray_icon = lambda: None
+QTimer.singleShot(8000, lambda: app.exit(3))
+cancelled = threading.Event()
+if sys.argv[1] == 'review':
+    controller.start()
+    assert controller.setup_window._mode == 'review'
+    QTimer.singleShot(50, controller.setup_window.close)
+else:
+    started = threading.Event()
+    def events(query, limit, mode, cancel, req_id):
+        started.set()
+        if cancel.wait(5):
+            cancelled.set()
+        return ()
+    with patch('haydar.ui.window.HybridSearch') as hybrid, patch('haydar.ui.window.HotkeyListener'):
+        hybrid.return_value.events = events
+        window = controller.search_window = SearchWindow(config, store=MagicMock())
+    window.search_requested.emit('test', 'semantic', 10, 0)
+    def quit_when_busy():
+        if started.is_set():
+            controller.request_quit()
+        else:
+            QTimer.singleShot(20, quit_when_busy)
+    QTimer.singleShot(20, quit_when_busy)
+assert app.exec() == 0
+assert controller._quitting
+if sys.argv[1] == 'search':
+    assert cancelled.is_set() and not window.search_thread.isRunning()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, stage],
+        env=dict(os.environ, HAYDAR_HOME=str(tmp_path), QT_QPA_PLATFORM="offscreen"),
+        capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

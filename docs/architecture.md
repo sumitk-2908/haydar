@@ -21,7 +21,7 @@ UI code uses the search interfaces for access to index data. For example, `ui/pr
 
 ## First launch
 
-1. `SetupCoordinator` looks for ripgrep in the package, the profile and the source tree, in that order. If a download is necessary, `ripgrep.py` verifies the archive against a pinned SHA-256 before extraction. Setup runs a version probe on the resolved executable.
+1. The desktop waits for **Start indexing** and a saved, nonempty selection. `SetupCoordinator` looks for ripgrep in the package, the profile and the source tree, in that order. If a download is necessary, `ripgrep.py` verifies the archive against a pinned SHA-256 before extraction. Setup runs a version probe on the resolved executable.
 2. Setup prepares the requested embedding model, checks that it can embed text and tests the ChromaDB collection. It then persists `search_ready`.
 3. The desktop controller keeps the setup window open during the initial crawl. It can reuse the verified store during indexing and warm-up. The search window opens after the initial index reaches `complete`.
 4. On later launches a ready, complete profile goes straight to search. An explicit user pause waits for **Resume Setup**. The lifecycle distinguishes that pause from an interrupted process.
@@ -33,16 +33,22 @@ The CLI checks prerequisites separately. A CLI search can run against a partial 
 Consider a change to `Design/Offline sync.md`.
 
 1. **Discovery.** A crawl prunes excluded paths and compares file size and modification time with the SQLite file cache. The cache also records a crawl generation to track which paths were seen.
-2. **Extraction.** Workers check file limits, stream the entire file through SHA-256 with the extension, extraction version and applicable OCR settings, extract text and split it into overlapping word spans. The default is 500 words with 50 words of overlap. Images awaiting OCR receive a separate disposition so a later backfill can target them.
-3. **Commit.** The engine groups work into batches. Chunk targets ramp from 64 to 128 to 256, subject to the configured limit. A byte limit also triggers a flush. Within the owning process, crawls and watcher writes serialize from extraction through commit. Each batch also takes the legacy index lock, applies vector changes, then commits cache rows in SQLite. If the cache write fails the job reports failure. The two stores do not share a database transaction.
-4. **Reconciliation.** After a completed crawl, stale entries under the scanned roots are removed. A partial crawl skips this step because an unseen file may still exist.
-5. **Subsequent edits.** Watchdog sends events to a bounded queue. It coalesces pending writes by path and passes them to a serialized writer. A queue overflow can request a catch-up scan.
+2. **Extraction.** Workers check file limits, stream the entire file through SHA-256 with the extension, extraction version and applicable OCR settings, extract text and use the loaded tokenizer's decoded character offsets. New indexes use up to 224 content tokens with 34 repeated tokens. Special tokens count against the model limit. Legacy manifests retain their word policy until a verified rebuild. Images awaiting OCR receive a separate disposition so a later backfill can target them.
+3. **Commit.** The engine groups work into batches. Chunk targets ramp from 64 to 128 to 256, subject to the configured limit. Batches also flush at 256 files or 32 MiB of UTF-8 text. Large files use multiple bounded vector writes under one journal entry, followed by a single SQLite commit. Within the owning process, crawls and watcher writes serialize from extraction through commit. Each batch also takes the legacy index lock, applies vector changes, then commits cache rows in SQLite. If the cache write fails the job reports failure. Haydar writes an atomic intent file before changing either store and clears it after both commits. An interrupted write routes startup to repair.
+4. **Reconciliation.** Initial crawls and authoritative catch-up scans remove stale entries in pages of up to 256 paths only under fully enumerated roots. A pause, cancellation, ordinary incremental pass or OCR backfill cannot authorize deletion.
+5. **Subsequent edits.** Watchdog sends events to a bounded queue. It coalesces pending writes by path and passes them to a serialized writer. Startup, queue overflow, directory changes and reconnects request catch-up. A request during a scan schedules another pass. File writes retry transient errors up to three attempts.
+
+### Rebuild and recovery
+
+The vector store sends up to 16 chunks per inference call, subject to the backend limit. A waiting search can take the embedding lock between calls. SQLite marks a file complete only after all its calls succeed.
+
+`search/generations.py` builds a fresh Chroma collection and SQLite file cache beside the active index. Verification compares chunk counts per path and runs test queries. After the writers close, one atomic replacement of `db/active.json` selects the generation. The manifest records the schema, model revision, dimension, metric, tokenizer, chunk policy and extraction version. Search and watcher writes read that policy while applying the latest user folder restrictions. See [Index recovery](configuration.md#index-recovery) for rollback and cleanup.
 
 ## Query paths
 
 ### Semantic
 
-`HybridSearch` uses an injected store or creates `VectorStore` on demand. It starts with three times the result limit from the cosine-distance collection and requests more candidates within a bounded budget when filtering or deduplication leaves too few files. It converts distances to scores, keeps the best chunk per file and builds snippets from the stored passages. Scores indicate similarity and are not probabilities.
+`HybridSearch` uses an injected store or creates `VectorStore` on demand. It starts with three times the result limit from the cosine-distance collection and requests more candidates up to 4,096 candidates when filtering or deduplication leaves too few files. It converts distances to scores, keeps the best chunk per file and builds snippets from the stored passages. Scores indicate similarity. Missing distances sort last and appear as unknown. The UI labels scores below 0.42 as weak without filtering results.
 
 ### Keyword
 
