@@ -143,9 +143,48 @@ def test_installer_refuses_bad_downloads(tmp_path):
 
 def test_publication_requires_lifecycle():
     workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
-    assert "publish:\n    needs: lifecycle" in workflow
+    assert "publish:\n    needs: [lifecycle, build]" in workflow
+    assert "needs: [test, docs]" in workflow
+    assert "mkdocs build --strict" in workflow
+    assert "prerelease: ${{ fromJSON(needs.build.outputs.prerelease) }}" in workflow
     assert "installer_lifecycle_probe.ps1" in workflow
     assert workflow.index("release_checksums.py --verify") < workflow.index(
         "Create Release"
     )
     assert "dist/SHA256SUMS.txt" in workflow
+
+
+def test_version_gate(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from check_release import validate
+
+    assert validate("v1.0.0-rc.1", "1.0.0rc1", "1.0.0rc1", "1.0.0rc1", "1.0.0-rc.1")
+    assert not validate("v1.0.0", *(["1.0.0"] * 4))
+    for i in range(4):
+        values = ["1.0.0"] * 4
+        values[i] = "0.9.0"
+        with pytest.raises(ValueError):
+            validate("v1.0.0", *values)
+    with pytest.raises(ValueError):
+        validate("vlatest", *(["1.0.0"] * 4))
+
+
+@pytest.mark.skipif(not SHELL, reason="PowerShell required")
+@pytest.mark.parametrize("failure", ["download", "installer"])
+def test_interrupted_install(tmp_path, failure):
+    asset = tmp_path / "Haydar-Setup-x64.exe"
+    asset.write_bytes(b"test installer")
+    (tmp_path / (asset.name + ".sha256")).write_text(hashlib.sha256(asset.read_bytes()).hexdigest())
+    existing = tmp_path / "Haydar" / "haydar.exe"
+    existing.parent.mkdir()
+    existing.write_bytes(b"previous")
+    result = subprocess.run(
+        [SHELL, "-NoProfile", "-NonInteractive", "-File",
+         "tests/installer_checksum_checks.ps1", str(tmp_path), failure],
+        capture_output=True, timeout=30, cwd=ROOT,
+    )
+    assert result.returncode != 0
+    assert b"simulated interruption" in result.stdout + result.stderr
+    assert (tmp_path / "launch-requested").exists() == (failure == "installer")
+    assert not list(tmp_path.glob("haydar_install_*"))
+    assert existing.read_bytes() == b"previous"

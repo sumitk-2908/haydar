@@ -9,6 +9,8 @@ exclude_docs: |
   haydar-design-lab.html
   haydar-test-query-benchmark.md
   implementation-plan.md
+  release-readiness.md
+  phase-j-verification.md
 
 theme:
   name: material
@@ -27,6 +29,7 @@ nav:
   - Installation: installation.md
   - Quick Start: quick-start.md
   - Configuration: configuration.md
+  - Compatibility and recovery: compatibility.md
   - Performance: performance.md
   - Architecture: architecture.md
   - Changelog: https://github.com/sumitk-2908/haydar/blob/master/CHANGELOG.md

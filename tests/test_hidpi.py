@@ -36,6 +36,10 @@ def config():
 
 
 def _disable_engine(monkeypatch):
+    monkeypatch.setattr(SearchWindow, "_start_staleness_check", lambda self: None)
+    monkeypatch.setattr(SearchWindow, "_start_update_check", lambda self: None)
+    # Assert the target position independently of the entrance animation's rise.
+    monkeypatch.setattr("haydar.ui.window.animate_window_fade_in", lambda *a, **kw: None)
     monkeypatch.setattr("haydar.ui.window.HybridSearch.__init__", lambda self, config: None)
 
 

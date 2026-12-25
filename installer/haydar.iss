@@ -1,11 +1,11 @@
 ; Inno Setup 6 installer script for Haydar (per-user, no admin required).
 ; Build after `pyinstaller haydar.spec`:
-;   iscc /DAppVersion=0.8.0 installer\haydar.iss
+;   iscc /DAppVersion=0.9.0 installer\haydar.iss
 ;
 ; User data under %USERPROFILE%\.haydar is intentionally preserved on uninstall.
 
 #ifndef AppVersion
-  #define AppVersion "0.8.0"
+  #define AppVersion "0.9.0"
 #endif
 
 #define AppName "Haydar"

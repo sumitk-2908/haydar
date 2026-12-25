@@ -12,6 +12,10 @@ A cancelled or paused first index waits for **Resume Setup**. If setup fails, **
 
 After setup, the background watcher picks up changes while Haydar is running. Open **Settings → Folders** to change the selection. **Save changes** schedules another crawl.
 
+## Find a file by title
+
+Type all or part of an indexed filename in either search mode. For example, `fruit` finds `Fruit.txt`, `Fruit basket.docx` and `Summer Fruit Notes.pdf` even if their contents never mention fruit. Haydar ignores capitalization and ranks exact filenames first. Include the extension to narrow the search to a specific filename.
+
 ## Try both search modes
 
 Save a text file containing *Keep edits in a local queue when the network drops* in a watched folder. Give the watcher time to index it.
@@ -70,5 +74,7 @@ Use `ocr backfill` to process deferred images with a working engine. The `update
 | Missing results | Check **Settings → Folders**, the selected search mode and the [indexing limits](configuration.md). |
 | Background indexing stopped | Use **Resume** for a paused job or **Retry** for a failed job when offered in the status band. |
 | Shortcut conflict | Open Haydar from the system tray and change the hotkey in **Settings → Search**. |
+| Rebuild required after upgrade | Keep a matching profile backup, check free space and follow [upgrade and recovery](compatibility.md#upgrading-and-recovering). |
+| Image text missing | Check the Tesseract executable and English data, then [backfill deferred images](compatibility.md#optional-ocr). |
 
 Diagnostic logs are in `%USERPROFILE%\.haydar\logs\haydar.log` by default.

@@ -10,6 +10,18 @@ from haydar.ocr import TesseractInfo, TesseractStatus
 from haydar.ui.settings import SettingsWindow
 
 
+@pytest.fixture(autouse=True)
+def isolated_settings_detection(monkeypatch, qtbot):
+    """Keep host OCR subprocesses and worker lifetimes out of unrelated UI tests."""
+    existing = set(SettingsWindow._active_ocr_jobs)
+    monkeypatch.setattr(
+        "haydar.ui.settings.detect_tesseract",
+        lambda: TesseractInfo(TesseractStatus.NOT_FOUND, None, None),
+    )
+    yield
+    qtbot.waitUntil(lambda: not (SettingsWindow._active_ocr_jobs - existing), timeout=5000)
+
+
 def test_settings_constructs(qtbot, tmp_haydar):
     w = SettingsWindow(HaydarConfig(folders=[], initialized=True))
     qtbot.addWidget(w)
@@ -293,15 +305,21 @@ def test_advanced_tab_reindex_warning(qtbot, tmp_haydar, monkeypatch):
     w.model_edit.setText("new-model")
 
     mock_save = MagicMock()
+    from haydar.ui.components import InfoModal
+
     mock_msgbox = MagicMock()
     monkeypatch.setattr(w.config, "save", mock_save)
-    monkeypatch.setattr(QMessageBox, "information", mock_msgbox)
+    monkeypatch.setattr(InfoModal, "exec", mock_msgbox)
     monkeypatch.setattr(w, "hide", MagicMock())
 
     w._apply()
 
     assert mock_save.call_count == 1
     assert mock_msgbox.call_count == 1
+    dialog = w.findChild(InfoModal)
+    assert dialog.windowTitle() == "Settings saved"
+    assert any("Advanced" in label.text() and "Rebuild index" in label.text()
+               for label in dialog.findChildren(QLabel))
 
     # Check that the config values were actually updated
     assert w.config.chunk_size == 1000

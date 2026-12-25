@@ -763,3 +763,250 @@ def test_cleanup_failure_publishes_one_failed_terminal(config):
     assert jobs.wait_for_terminal(5)
     assert published == [(JobOutcome.FAILED, False)]
     assert config.initial_index_state == "failed"
+
+
+# -- Phase I.3 regression tests ---------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="WindowsApiObserver filter is Windows-only")
+def test_windows_observer_excludes_last_access_and_preserves_other_flags():
+    from watchdog.observers.winapi import (
+        FILE_NOTIFY_CHANGE_ATTRIBUTES,
+        FILE_NOTIFY_CHANGE_CREATION,
+        FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_ACCESS,
+        FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SECURITY,
+        FILE_NOTIFY_CHANGE_SIZE,
+    )
+
+    from haydar.indexer.watcher import create_observer
+
+    observer = create_observer()
+    mask = observer._emitter_kwargs["notify_filter"]
+    assert not (mask & FILE_NOTIFY_CHANGE_LAST_ACCESS)
+    for required in (
+        FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_NOTIFY_CHANGE_CREATION,
+        FILE_NOTIFY_CHANGE_SIZE,
+        FILE_NOTIFY_CHANGE_ATTRIBUTES,
+        FILE_NOTIFY_CHANGE_SECURITY,
+    ):
+        assert mask & required
+
+
+def test_non_windows_observer_factory_uses_default_observer(monkeypatch):
+    import haydar.indexer.watcher as watcher_module
+
+    sentinel = object()
+    monkeypatch.setattr(watcher_module.sys, "platform", "linux")
+    monkeypatch.setattr(watcher_module, "Observer", lambda: sentinel)
+
+    assert watcher_module.create_observer() is sentinel
+
+
+def test_overflow_logs_are_aggregated_instead_of_one_per_dropped_event(clock, caplog):
+    import logging
+
+    overflows = []
+    queue = _queue(clock, capacity=2048, on_overflow=lambda: overflows.append(1))
+    with caplog.at_level(logging.WARNING, logger="haydar.indexer.watcher"):
+        for index in range(10_000):
+            queue.submit(WriteKind.INDEX, rf"C:\Docs\file-{index}.txt")
+        _drain(queue)
+
+    assert len(queue) == 0
+    assert queue.dropped == 7952
+    assert queue.overflow_events == 1
+    assert overflows == [1]
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    # Burst-start warning + drain summary warning, never 7,952 individual lines.
+    assert len(warnings) <= 2
+    assert "7951" in warnings[-1].message or "7952" in warnings[-1].message
+
+
+def test_os_events_lost_notification_coalesces_and_requests_scan(config, clock):
+    from watchdog.events import EventsLostEvent
+
+    scans = []
+    queue = _queue(clock, capacity=8, on_overflow=lambda: scans.append(1))
+    handler = _WatchEventHandler(config, queue)
+
+    handler.on_events_lost(EventsLostEvent(src_path=r"C:\Docs", is_directory=True))
+    handler.on_events_lost(EventsLostEvent(src_path=r"C:\Docs", is_directory=True))
+
+    diag = queue.diagnostics()
+    assert diag["os_overflows"] == 2
+    assert diag["overflow_bursts"] == 1
+    assert len(scans) == 2
+
+
+def test_unchanged_file_is_not_reembedded_by_watcher_index_file(tmp_path, config):
+    import os
+
+    from haydar.indexer.engine import IndexingEngine, WriteOutcome
+
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    doc = folder / "same.txt"
+    doc.write_text("unchanged body text", encoding="utf-8")
+    config.folders = [str(folder)]
+    store = MagicMock()
+
+    with IndexingEngine(config, store=store) as engine:
+        first = engine.index_file(doc)
+        assert first is WriteOutcome.APPLIED
+        assert store.add_documents.call_count == 1
+
+        # Touch mtime without changing content.
+        stat = doc.stat()
+        os.utime(doc, (stat.st_atime, stat.st_mtime + 10.0))
+
+        second = engine.index_file(doc)
+        assert second is WriteOutcome.APPLIED
+        # No delete or re-embed when content hash matches cache.
+        assert store.add_documents.call_count == 1
+        assert store.delete_by_filepath.call_count == 1
+        assert engine.cache.get(str(doc))["mtime"] == pytest.approx(stat.st_mtime + 10.0)
+
+
+def test_reconcile_preserves_live_allowed_file_recreated_after_discovery(tmp_path, config):
+    from haydar.indexer.engine import IndexingEngine, IndexSnapshot
+
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    live = folder / "recreated.txt"
+    live.write_text("still here", encoding="utf-8")
+    gone = folder / "deleted.txt"
+    config.folders = [str(folder)]
+    store = MagicMock()
+
+    with IndexingEngine(config, store=store) as engine:
+        gen1 = engine.cache.next_generation()
+        engine.cache.set(str(live), 1.0, 10, "a" * 64, 1, generation=gen1)
+        engine.cache.set(str(gone), 1.0, 10, "b" * 64, 1, generation=gen1)
+
+        gen2 = engine.cache.next_generation()
+        snap = IndexSnapshot(covered_roots=(str(folder),))
+        engine._reconcile(gen2, snap)
+
+        assert engine.cache.get(str(live)) is not None
+        assert engine.cache.get(str(gone)) is None
+        assert snap.deleted == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="WindowsApiObserver filter is Windows-only")
+def test_read_sweep_10000_unchanged_files_and_single_edit(tmp_path, config):
+    import time
+
+    from watchdog.observers.winapi import FILE_NOTIFY_CHANGE_LAST_ACCESS
+
+    from haydar.indexer.engine import IndexingEngine
+
+    folder = tmp_path / "sweep"
+    folder.mkdir()
+    for i in range(10_000):
+        (folder / f"f{i}.txt").write_bytes(b"static")
+
+    config.folders = [str(folder)]
+    config.initial_index_state = "complete"
+    store = MagicMock()
+    engine = IndexingEngine(config, store=store)
+    watcher = FileWatcher(config, engine=engine)
+    watcher.start(blocking=False)
+    try:
+        # Read every unchanged file while the watcher is live.
+        for entry in folder.iterdir():
+            _ = entry.read_bytes()
+        time.sleep(0.75)
+
+        diag = watcher.diagnostics()
+        assert diag["dropped_events"] == 0
+        assert diag["os_overflows"] == 0
+        assert not (diag["notify_filter"] & FILE_NOTIFY_CHANGE_LAST_ACCESS)
+        assert store.add_documents.call_count == 0
+
+        # Modify a single file during/after the sweep and verify it IS indexed.
+        target = folder / "f42.txt"
+        target.write_text("updated during sweep", encoding="utf-8")
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not engine.cache.get(str(target)):
+            time.sleep(0.05)
+        assert engine.cache.get(str(target)) is not None
+        assert store.add_documents.call_args.kwargs["documents"] == ["updated during sweep"]
+    finally:
+        watcher.stop()
+        assert not watcher.writer.running
+        assert watcher._observer is None
+        assert not watcher._monitor.is_alive()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="WindowsApiObserver filter is Windows-only")
+def test_sleep_reconnect_restores_notify_filter(tmp_path, config, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from watchdog.observers.winapi import FILE_NOTIFY_CHANGE_LAST_ACCESS
+
+    folder = tmp_path / "reconnect"
+    folder.mkdir()
+    config.folders = [str(folder)]
+    scan = threading.Event()
+    watcher = FileWatcher(config, engine=MagicMock())
+    watcher.set_overflow_callback(scan.set)
+    watcher.start(blocking=False)
+    try:
+        previous = watcher._observer
+        assert not (previous._emitter_kwargs["notify_filter"] & FILE_NOTIFY_CHANGE_LAST_ACCESS)
+        monkeypatch.setattr(
+            "haydar.indexer.watcher.time",
+            SimpleNamespace(time=lambda: time.time() + 90),
+        )
+        assert scan.wait(6)
+        current = watcher._observer
+        assert current is not previous
+        assert not (current._emitter_kwargs["notify_filter"] & FILE_NOTIFY_CHANGE_LAST_ACCESS)
+        assert not previous.is_alive()
+    finally:
+        watcher.stop()
+
+
+def test_10000_genuine_file_changes_converge_with_bounded_queue(tmp_path, config):
+    import time
+
+    from haydar.indexer.engine import IndexingEngine, JobKind, JobOutcome
+
+    folder = tmp_path / "burst"
+    folder.mkdir()
+    config.folders = [str(folder)]
+    config.initial_index_state = "complete"
+    store = MagicMock()
+    engine = IndexingEngine(config, store=store)
+    scans = threading.Event()
+    watcher = FileWatcher(config, engine=engine, queue_capacity=2048)
+    watcher.set_overflow_callback(scans.set)
+    watcher.start(blocking=False)
+    try:
+        watcher.queue.debounce_seconds = 120
+        for i in range(10_000):
+            (folder / f"b{i}.txt").write_text(f"payload-{i}", encoding="utf-8")
+
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and watcher.queue.dropped == 0 and watcher.queue.os_overflows == 0:
+            time.sleep(0.05)
+
+        assert len(watcher.queue) <= 2048
+        assert scans.wait(5)
+        result = engine.run_job(kind=JobKind.INCREMENTAL, authoritative=True)
+        assert result.outcome is JobOutcome.COMPLETE
+        expected_paths = {str(p) for p in folder.glob("*.txt")}
+        assert len(expected_paths) == 10_000
+        assert engine.cache.get_all_filepaths() == expected_paths
+    finally:
+        watcher.stop()
+        assert not watcher.writer.running
+        assert watcher._observer is None
+        assert not watcher._monitor.is_alive()

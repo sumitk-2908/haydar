@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -60,6 +61,36 @@ RETRY_BACKOFF_SECONDS = (0.25, 1.0)
 
 # How long the consumer blocks waiting for work before re-checking its stop flag.
 CONSUMER_POLL_SECONDS = 0.25
+
+# Minimum seconds between periodic summary warnings while a queue overflow
+# burst stays active. Avoids flooding logs with thousands of identical lines.
+OVERFLOW_LOG_INTERVAL_SECONDS = 30.0
+
+
+def _windows_notify_filter() -> int | None:
+    """Return the Windows ReadDirectoryChanges mask without last-access events.
+
+    Preserves content, filename, directory, creation, size, attribute, and
+    security notifications while excluding ``FILE_NOTIFY_CHANGE_LAST_ACCESS``
+    so reading unchanged files does not trigger indexing floods.
+    """
+    if sys.platform != "win32":
+        return None
+    from watchdog.observers.winapi import (
+        FILE_NOTIFY_CHANGE_LAST_ACCESS,
+        WATCHDOG_FILE_NOTIFY_FLAGS,
+    )
+
+    return WATCHDOG_FILE_NOTIFY_FLAGS & ~FILE_NOTIFY_CHANGE_LAST_ACCESS
+
+
+def create_observer() -> Any:
+    """Create the platform observer with Windows last-access filtering applied."""
+    if sys.platform == "win32":
+        from watchdog.observers.read_directory_changes import WindowsApiObserver
+
+        return WindowsApiObserver(notify_filter=_windows_notify_filter())
+    return Observer()
 
 
 class WriteKind(Enum):
@@ -103,7 +134,13 @@ class WatchEventQueue:
         self._condition = threading.Condition()
         self._closed = False
         self.dropped = 0
+        self.os_overflows = 0
+        self.overflow_events = 0
         self._overflow_reported = False
+        self._dropped_since_log = 0
+        self._os_overflows_since_log = 0
+        self._last_overflow_log = 0.0
+        self._overflow_log_interval = OVERFLOW_LOG_INTERVAL_SECONDS
 
     # -- helpers -----------------------------------------------------------
 
@@ -123,6 +160,64 @@ class WatchEventQueue:
     def __len__(self) -> int:
         with self._condition:
             return len(self._pending)
+
+    def diagnostics(self) -> dict[str, int | bool]:
+        """Return bounded, thread-safe queue and overflow counters."""
+        with self._condition:
+            return {
+                "queue_depth": len(self._pending),
+                "queue_capacity": self.capacity,
+                "dropped_events": self.dropped,
+                "overflow_bursts": self.overflow_events,
+                "os_overflows": self.os_overflows,
+                "overflow_active": self._overflow_reported,
+            }
+
+    def _flush_overflow_log_locked(self, *, force: bool = False) -> None:
+        """Emit one aggregated warning for accumulated overflow events."""
+        if not (self._dropped_since_log or self._os_overflows_since_log):
+            return
+        now = self._now()
+        if (
+            not force
+            and self._last_overflow_log > 0.0
+            and (now - self._last_overflow_log) < self._overflow_log_interval
+        ):
+            return
+        logger.warning(
+            "Watcher overflow summary: dropped %d pending write(s) "
+            "(total=%d, capacity=%d), os_overflows=%d (total=%d); "
+            "catch-up scan requested.",
+            self._dropped_since_log,
+            self.dropped,
+            self.capacity,
+            self._os_overflows_since_log,
+            self.os_overflows,
+        )
+        self._dropped_since_log = 0
+        self._os_overflows_since_log = 0
+        self._last_overflow_log = now
+
+    def record_os_overflow(self, path: str = "") -> None:
+        """Coalesce an OS-level buffer overflow notification and request scan."""
+        callback: Callable[[], None] | None = None
+        with self._condition:
+            if self._closed:
+                return
+            self.os_overflows += 1
+            self._os_overflows_since_log += 1
+            if not self._overflow_reported:
+                self._overflow_reported = True
+                self.overflow_events += 1
+                self._flush_overflow_log_locked(force=True)
+            else:
+                self._flush_overflow_log_locked(force=False)
+            callback = self._on_overflow
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.exception("Watcher OS overflow handler failed")
 
     def snapshot(self) -> list[tuple[WriteKind, str]]:
         """Return pending writes in order. For tests and diagnostics only."""
@@ -154,17 +249,17 @@ class WatchEventQueue:
             if key in self._pending:
                 self._pending.pop(key)
             elif len(self._pending) >= self.capacity:
-                dropped_key, _dropped = self._pending.popitem(last=False)
+                self._pending.popitem(last=False)
                 self.dropped += 1
-                logger.warning(
-                    "Watcher queue is full (%d); dropped a pending write for %s.",
-                    self.capacity,
-                    dropped_key,
-                )
+                self._dropped_since_log += 1
                 if not self._overflow_reported:
                     self._overflow_reported = True
+                    self.overflow_events += 1
                     overflowed = True
                     callback = self._on_overflow
+                    self._flush_overflow_log_locked(force=True)
+                else:
+                    self._flush_overflow_log_locked(force=False)
             self._pending[key] = PendingWrite(kind=kind, path=absolute, due=due)
             self._condition.notify()
 
@@ -193,7 +288,9 @@ class WatchEventQueue:
                 item = self._pop_due_locked()
                 if item is not None:
                     if not self._pending:
-                        # Drained: the next burst may report overflow again.
+                        # Drained: emit any coalesced summary and allow the next
+                        # burst to report overflow immediately.
+                        self._flush_overflow_log_locked(force=True)
                         self._overflow_reported = False
                     return item
                 wait = self._wait_seconds_locked(deadline)
@@ -245,6 +342,7 @@ class WatchEventQueue:
 
     def close(self) -> None:
         with self._condition:
+            self._flush_overflow_log_locked(force=True)
             self._closed = True
             self._condition.notify_all()
 
@@ -313,6 +411,9 @@ class _WatchEventHandler(FileSystemEventHandler):
         if self._is_indexable(source):
             self.queue.submit(WriteKind.REMOVE, source)
         self._submit_index(event, "dest_path")
+
+    def on_events_lost(self, event: FileSystemEvent) -> None:
+        self.queue.record_os_overflow(os.fsdecode(getattr(event, "src_path", "") or ""))
 
 
 class SerializedWriter:
@@ -438,10 +539,30 @@ class FileWatcher:
         # requires a stop/reconcile/restart rather than an in-place edit.
         self.folders: tuple[str, ...] = ()
         self._observer: Any = None
+        self._notify_filter: int | None = _windows_notify_filter()
         self._stopping = threading.Event()
         self._monitor: threading.Thread | None = None
         self._scan_requested = threading.Event()
         self._callback = on_overflow
+
+    def diagnostics(self) -> dict[str, int | bool | None]:
+        """Return bounded, thread-safe watcher and observer health diagnostics."""
+        diag: dict[str, int | bool | None] = dict(self.queue.diagnostics())
+        observer = self._observer
+        emitters = list(getattr(observer, "emitters", ())) if observer is not None else []
+        diag.update(
+            {
+                "observer_alive": bool(observer is not None and observer.is_alive()),
+                "emitter_count": len(emitters),
+                "dead_emitters": sum(1 for e in emitters if not e.is_alive()),
+                "writer_running": self.writer.running,
+                "writer_processed": self.writer.processed,
+                "writer_failed": self.writer.failed,
+                "watched_folders": len(self.folders),
+                "notify_filter": self._notify_filter,
+            }
+        )
+        return diag
 
     def set_failure_callback(self, callback):
         self.writer.on_failure = callback
@@ -457,7 +578,7 @@ class FileWatcher:
             self._observer.join(timeout=5)
             if self._observer.is_alive():
                 raise TimeoutError("Previous observer has not stopped.")
-        observer = Observer()
+        observer = create_observer()
         handler = _WatchEventHandler(self.config, self.queue)
         for root in roots:
             observer.schedule(handler, root, recursive=True)
@@ -476,12 +597,14 @@ class FileWatcher:
         last = time.time()
         last_poll = last
         dropped = 0
+        os_overflows = 0
         while not self._stopping.wait(1):
             try:
                 now = time.time()
                 roots = self._roots()
-                if dropped != self.queue.dropped:
+                if dropped != self.queue.dropped or os_overflows != self.queue.os_overflows:
                     dropped = self.queue.dropped
+                    os_overflows = self.queue.os_overflows
                     self._scan_requested.set()
                 resumed = now - last_poll > 10 or now < last_poll
                 last_poll = now

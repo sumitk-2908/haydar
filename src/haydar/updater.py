@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import urllib.request
 
 from packaging.version import InvalidVersion, Version
@@ -16,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 def get_latest_version(timeout: float = 5.0) -> str | None:
-    """Hit GitHub Releases API; return a valid version or ``None`` on any error."""
+    """Return the original stable release tag, or None on error."""
     try:
         request = urllib.request.Request(
             RELEASES_API,
@@ -31,9 +32,11 @@ def get_latest_version(timeout: float = 5.0) -> str | None:
         tag = data.get("tag_name")
         if not isinstance(tag, str):
             raise ValueError("GitHub release response has no string tag_name")
-        version = tag[1:] if tag.startswith("v") else tag
-        Version(version)
-        return version
+        if data.get("prerelease") or data.get("draft") or not re.fullmatch(
+            r"v?[0-9]+(?:\.[0-9]+)+", tag
+        ):
+            return None
+        return tag
     except Exception as exc:
         # Keep the public fail-soft contract while retaining bounded diagnostics.
         logger.debug("Update check failed: %s", exc)
@@ -55,9 +58,10 @@ def is_newer(latest: str, current: str) -> bool:
 
 def get_release_url(version: str) -> str:
     """Return the fixed-origin GitHub page for a valid PEP 440 release."""
-    normalized = version[1:] if version.startswith("v") else version
+    if not re.fullmatch(r"[a-zA-Z0-9.+_-]+", version):
+        raise ValueError(f"Invalid release version: {version!r}")
     try:
-        validated = Version(normalized)
+        Version(version)
     except InvalidVersion as exc:
         raise ValueError(f"Invalid release version: {version!r}") from exc
-    return f"{RELEASES_BASE}/v{validated}"
+    return f"{RELEASES_BASE}/{version}"

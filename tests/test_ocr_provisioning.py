@@ -241,6 +241,8 @@ def test_a_truncated_download_is_rejected(archive_server, tmp_path):
 
 
 def test_being_offline_is_reported_as_retryable(archive_server):
+    from urllib.error import HTTPError
+
     root, base_url = archive_server
     asset = _asset(f"{base_url}/missing.zip", "a" * 64)
 
@@ -249,6 +251,8 @@ def test_being_offline_is_reported_as_retryable(archive_server):
 
     assert excinfo.value.error_code == "offline"
     assert excinfo.value.retryable is True
+    assert isinstance(excinfo.value.__cause__, HTTPError)
+    assert excinfo.value.__cause__.closed
 
 
 def test_an_unreviewed_asset_refuses_to_download_at_all(archive_server):

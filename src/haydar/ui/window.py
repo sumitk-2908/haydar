@@ -292,14 +292,14 @@ class SearchWindow(QWidget):
         search_layout.setSpacing(10)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search")
+        self.search_input.setPlaceholderText("Search filenames and contents")
         self.search_input.setFixedHeight(36)
         self.search_input.addAction(
             mono_icon("search", ThemeColors.TEXT_MUTED, size=16),
             QLineEdit.LeadingPosition,
         )
         self.search_input.setAccessibleName("Search query")
-        self.search_input.setAccessibleDescription("Enter text to search files")
+        self.search_input.setAccessibleDescription("Search by filename or file contents")
         self.search_input.setStyleSheet(f"""
             QLineEdit {{
                 background-color: {ThemeColors.BG_INPUT};
@@ -958,13 +958,15 @@ class SearchWindow(QWidget):
             return True
         return False
 
-    def _invalidate_search(self):
+    def _invalidate_search(self, *, pending=False):
         self._results_current = False
         self._active_request_id += 1
         if self.search_worker is not None:
             self.search_worker.set_request_id(self._active_request_id)
         self.results_list.set_results([], "")
-        self._hide_results()
+        self.close_preview()
+        # Keep a stretchable center while the previous results are invalid.
+        self.results_splitter.setVisible(pending and self._empty_state.isHidden())
         self._error_state.hide()
         self._no_results_state.hide()
         self._result_hints.hide()
@@ -979,7 +981,7 @@ class SearchWindow(QWidget):
         self.status_label.setAccessibleDescription("Ready")
 
     def on_text_changed(self, text: str):
-        self._invalidate_search()
+        self._invalidate_search(pending=bool(text.strip()))
         if text.strip():
             self.search_timer.start()
         else:
@@ -1000,7 +1002,7 @@ class SearchWindow(QWidget):
                 self.on_search_error(self.engine_error)
             return
 
-        self._invalidate_search()
+        self._invalidate_search(pending=bool(query))
 
         if query:
             self._try_keyword_btn.hide()
@@ -1091,7 +1093,8 @@ class SearchWindow(QWidget):
             )
             self._try_keyword_btn.setVisible(self.search_mode == "semantic" and bool(query))
             self._no_results_state.show()
-            self._set_content_height(self.BASE_EMPTY_HEIGHT)
+            if getattr(self, "_current_base_height", None) != self.BASE_RESULTS_HEIGHT:
+                self._set_content_height(self.BASE_EMPTY_HEIGHT)
 
     def on_search_error(self, message: str):
         """Handle errors from the search worker with the dedicated error callout."""

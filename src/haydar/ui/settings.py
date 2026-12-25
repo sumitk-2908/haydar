@@ -9,7 +9,6 @@ from PySide6.QtCore import QObject, QPoint, QSize, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QColor, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -268,7 +267,9 @@ class SettingsWindow(QWidget):
             scroll = QScrollArea()
             scroll.setFrameShape(QFrame.NoFrame)
             scroll.setWidgetResizable(True)
+            scroll.setObjectName("settingsScroll")
             scroll.setWidget(pane)
+            pane.setAutoFillBackground(False)
             self.tab_widget.addTab(scroll, title)
         self.tab_widget.addTab(self.advanced_tab, "Advanced")
         self.tab_widget.addTab(self.whats_new_tab, "What's New")
@@ -367,7 +368,11 @@ class SettingsWindow(QWidget):
                 font-weight: 500;
             }}
             QPushButton#railBtn:focus {{
-                border: 2px solid {ThemeColors.ACCENT};
+                border: 1px solid {ThemeColors.TEXT_SECONDARY};
+            }}
+            QScrollArea#settingsScroll {{
+                background-color: {ThemeColors.BG_CARD};
+                border: none;
             }}
             QTabWidget#settingsTabs::pane {{
                 border: none;
@@ -383,6 +388,19 @@ class SettingsWindow(QWidget):
                 color: {ThemeColors.TEXT_PRIMARY};
                 font-size: 13px;
                 background: transparent;
+            }}
+            QMessageBox {{
+                background-color: {ThemeColors.BG_CARD};
+            }}
+            QMessageBox QPushButton {{
+                background-color: {ThemeColors.PRIMARY_FILL};
+                color: {ThemeColors.PRIMARY_INK};
+                border: 1px solid {ThemeColors.PRIMARY_FILL};
+                border-radius: 6px;
+                padding: 6px 16px;
+            }}
+            QMessageBox QPushButton:focus {{
+                border-color: {ThemeColors.ACCENT};
             }}
             QLabel#paneTitle {{
                 color: {ThemeColors.TEXT_PRIMARY};
@@ -560,6 +578,7 @@ class SettingsWindow(QWidget):
     def _sync_nav_buttons(self, index: int) -> None:
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == index)
+        self._sidebar.update()
 
     def _set_tab_order(self) -> None:
         chain = [
@@ -839,11 +858,11 @@ class SettingsWindow(QWidget):
 
         rows = [
             _make_setting_row("Default mode", "Mode selected when launcher opens", self.default_mode_combo),
-            _make_setting_row("Max visible results", "Whole rows before scrolling", self.limit_spin),
-            _make_setting_row("File watcher debounce", "Delay before re-indexing saved files", self.debounce_spin),
+            _make_setting_row("Result limit", "Maximum number of files per search", self.limit_spin),
+            _make_setting_row("File update delay", "Delay before re-indexing saved files", self.debounce_spin),
             _make_setting_row(
                 "Global hotkey",
-                "pynput format or click Record and press a key chord",
+                "Click Record, then press your shortcut keys together.",
                 hk_controls,
                 extra_below=self.hotkey_error_label,
             ),
@@ -949,9 +968,9 @@ class SettingsWindow(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.setObjectName("settingsScroll")
         content = QWidget()
-        content.setStyleSheet("background: transparent;")
+
         inner = QVBoxLayout(content)
         inner.setContentsMargins(24, 20, 24, 16)
         inner.setSpacing(14)
@@ -959,33 +978,43 @@ class SettingsWindow(QWidget):
         inner.addWidget(
             self._pane_header(
                 "Advanced",
-                "Configure the embedding model, chunking, OCR, and exclusions",
+                "Manage the search index and choose how files are processed.",
             )
         )
 
-        self.updates_check = QCheckBox("Check GitHub for updates at startup (at most daily by default)")
-        self.updates_check.setChecked(bool(self.config.update_check_interval_hours))
-        inner.addWidget(self.updates_check)
-        self.health_label = QLabel("Index health")
+        self.updates_check = ToggleSwitch(bool(self.config.update_check_interval_hours))
+        self.updates_check.setAccessibleName("Check for updates at startup")
+        inner.addWidget(_make_group_card([
+            _make_setting_row("Check for updates at startup", "Checks GitHub once a day by default.", self.updates_check)
+        ]))
+
+        self.repair_button = QPushButton("Rebuild index")
+        self.repair_button.setObjectName("secondaryButton")
+        self.repair_button.clicked.connect(self.repair_requested.emit)
+        self.health_label = QLabel()
         self.health_label.setWordWrap(True)
         self.health_label.setTextFormat(Qt.PlainText)
-        self.repair_button = QPushButton("Repair / Rebuild")
-        self.repair_button.setAccessibleName("Repair or rebuild the search index")
-        self.repair_button.clicked.connect(self.repair_requested.emit)
-        inner.addWidget(_make_group_card([
-            _make_setting_row("Index health", "Rebuild from saved folders and settings", self.repair_button)
-        ]))
         self.health_label.setAccessibleName("Index health and last scan by folder")
         self.health_label.setTextInteractionFlags(Qt.TextSelectableByKeyboard | Qt.TextSelectableByMouse)
-        inner.addWidget(self.health_label)
-        actions = QHBoxLayout()
+        self.health_label.setContentsMargins(0, 10, 0, 10)
+        self.health_label.setStyleSheet(f"color: {ThemeColors.TEXT_SECONDARY}; font-size: 12px;")
+        action_row = QWidget()
+        actions = QHBoxLayout(action_row)
+        actions.setContentsMargins(0, 10, 0, 10)
+        actions.setSpacing(8)
         for label, callback in (("Retry scan", self.retry_requested.emit),
                                 ("Open log", self.log_requested.emit),
                                 ("Clear index...", self._confirm_clear)):
             button = QPushButton(label)
+            button.setObjectName("secondaryButton")
             button.clicked.connect(callback)
             actions.addWidget(button)
-        inner.addLayout(actions)
+        actions.addStretch()
+        inner.addWidget(_make_group_card([
+            _make_setting_row("Search index", "Rebuild using saved folders and settings.", self.repair_button),
+            self.health_label,
+            action_row,
+        ]))
 
         self.model_edit = QLineEdit(self.config.embedding_model)
         self.model_edit.setFixedWidth(180)
@@ -1057,18 +1086,18 @@ class SettingsWindow(QWidget):
         rows = [
             _make_setting_row(
                 "Embedding model",
-                "Requires download and re-index on change",
+                "Changing models downloads the new model and rebuilds the index.",
                 self.model_edit,
             ),
             _make_setting_row(
-                "Chunk size / overlap",
-                "Re-indexes local files (does not redownload model)",
+                "Text chunks",
+                "Size sets the length of each chunk. Overlap repeats tokens between chunks. Changes rebuild the index.",
                 chunk_wrap,
                 extra_below=self.overlap_error_label,
             ),
             _make_setting_row(
-                "Image OCR",
-                "Extract searchable text from screenshots",
+                "Image text recognition (OCR)",
+                "Make text in images searchable.",
                 self.ocr_install_btn,
                 extra_below=self.ocr_status_label,
             ),
@@ -1084,12 +1113,13 @@ class SettingsWindow(QWidget):
         self.excluded_edit.setAccessibleName("Excluded patterns")
         self.excluded_edit.setAccessibleDescription("Patterns for files and directories to ignore during indexing")
         inner.addWidget(self.excluded_edit)
-        excl_hint = QLabel("One pattern per line. Supports glob suffix (*) and directory names")
+        excl_hint = QLabel("Enter one folder name or pattern per line, such as node_modules or *.tmp.")
         excl_hint.setObjectName("sectionHint")
         inner.addWidget(excl_hint)
 
         inner.addStretch(1)
         scroll.setWidget(content)
+        content.setAutoFillBackground(False)
         outer.addWidget(scroll)
 
     # -- What's New tab ----------------------------------------------------
@@ -1281,7 +1311,7 @@ class SettingsWindow(QWidget):
     def refresh_health(self):
         from haydar.search.indexing_status import health_details
 
-        self.health_label.setText(health_details(self.config))
+        self.health_label.setText("\n\n".join(health_details(self.config).splitlines()))
 
     def show_settings(self, tab_index: int = 0) -> None:
         self.refresh_health()
@@ -1406,14 +1436,18 @@ class SettingsWindow(QWidget):
             self._warning(error)
             return
         self.config_changed.emit(self.config)
-        self._toast.show_message("Settings saved", anchor=self)
-
         if self._needs_reindex:
-            QMessageBox.information(
-                self,
-                "Haydar Settings",
-                "Choose Advanced > Index health > Repair / Rebuild to apply these changes.",
+            dialog = InfoModal(
+                "Settings saved",
+                "To apply these changes, open Settings, select Advanced and click Rebuild index.",
+                ok_label="OK",
+                icon_name="settings",
+                parent=self,
             )
+            dialog.exec()
+            dialog.deleteLater()
+        else:
+            self._toast.show_message("Settings saved", anchor=self)
 
         self.hide()
 

@@ -200,6 +200,21 @@ class ApplicationService:
     def watcher_running(self) -> bool:
         return self._watcher is not None
 
+    def watcher_diagnostics(self) -> dict[str, object]:
+        """Return bounded diagnostics for the active watcher, if any."""
+        with self._watcher_lock:
+            if self._watcher is None:
+                return {"watcher_running": False}
+            diag_fn = getattr(self._watcher.watcher, "diagnostics", None)
+            data = dict(diag_fn()) if callable(diag_fn) else {}
+            data["watcher_running"] = True
+            return data
+
+    def indexing_diagnostics(self) -> dict[str, object]:
+        """Return bounded diagnostics for the job coordinator."""
+        diag_fn = getattr(self.jobs, "diagnostics", None)
+        return dict(diag_fn()) if callable(diag_fn) else {}
+
     def start_watcher_if_eligible(self) -> bool:
         """Start the watcher only after a safe terminal crawl state.
 

@@ -11,8 +11,16 @@ from haydar.ripgrep import (
 )
 
 
-def test_get_release_asset_known_platform():
+@pytest.mark.parametrize("system,machine", [
+    ("Windows", "AMD64"), ("Linux", "x86_64"), ("Linux", "aarch64"),
+    ("Darwin", "arm64"), ("Darwin", "x86_64"),
+])
+def test_get_release_asset_known_platform(monkeypatch, system, machine):
+    monkeypatch.setattr("platform.system", lambda: system)
+    monkeypatch.setattr("platform.machine", lambda: machine)
     asset = get_release_asset()
+    if system == "Linux" and machine == "aarch64":
+        assert asset.endswith("aarch64-unknown-linux-gnu.tar.gz")
     assert asset in CHECKSUMS  # every returned asset has a pinned checksum
 
 

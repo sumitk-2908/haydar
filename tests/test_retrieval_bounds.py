@@ -19,7 +19,8 @@ from haydar.search.store import VectorStore
 
 
 @pytest.mark.parametrize(
-    "text", ["val[i]+=n*2;" * 3000, "é" * 33000, "one two three tail"]
+    "text", ["val[i]+=n*2;" * 3000, "é" * 33000, "one two three tail"],
+    ids=["dense-code", "unbroken-unicode", "short-tail"],
 )
 def test_token_windows_have_no_gaps_or_truncated_tail(text):
     def offsets(value):

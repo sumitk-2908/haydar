@@ -42,7 +42,7 @@ def test_is_newer_malformed_tag_returns_false():
 def test_get_latest_version_request_contract(mock_urlopen):
     mock_urlopen.return_value = _response(b'{"tag_name": "v0.3.0"}')
 
-    assert get_latest_version(timeout=2.5) == "0.3.0"
+    assert get_latest_version(timeout=2.5) == "v0.3.0"
 
     request = mock_urlopen.call_args.args[0]
     assert request.get_header("User-agent") == f"haydar/{__version__}"
@@ -71,6 +71,9 @@ def test_get_latest_version_timeout_returns_none(mock_urlopen):
         b"{}",
         b'{"tag_name": 3}',
         b'{"tag_name": "nightly"}',
+        b'{"tag_name": "v1.0.0-rc.1"}',
+        b'{"tag_name": "v1.0.0", "prerelease": true}',
+        b'{"tag_name": "v1.0.0", "draft": true}',
         b'\xff',
     ],
 )
@@ -87,7 +90,8 @@ def test_get_latest_version_accepts_unprefixed_tag(mock_urlopen):
 
 
 def test_get_release_url_format_and_validation():
-    assert get_release_url("0.3.0").endswith("/v0.3.0")
+    assert get_release_url("0.3.0").endswith("/0.3.0")
+    assert get_release_url("v1.0.0-rc.1").endswith("/v1.0.0-rc.1")
     assert get_release_url("v0.3.0").endswith("/v0.3.0")
     with pytest.raises(ValueError):
         get_release_url("../../bad#fragment")

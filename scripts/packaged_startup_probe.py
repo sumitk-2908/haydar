@@ -97,7 +97,8 @@ def _tail(path: Path, limit: int = 40) -> str:
     return "\n".join(lines[-limit:]) or "(empty log)"
 
 
-def run_probe(exe: Path, *, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> int:
+def run_probe(exe: Path, *, timeout: int = DEFAULT_TIMEOUT_SECONDS,
+              expected_version: str | None = None) -> int:
     if not exe.is_file():
         print(f"FAIL: no such executable: {exe}")
         return 2
@@ -153,6 +154,8 @@ def run_probe(exe: Path, *, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> int:
         else:
             print(json.dumps(report, indent=2, sort_keys=True))
             problems.extend(validate_report(report))
+            if expected_version and isinstance(report, dict) and report.get("version") != expected_version:
+                problems.append(f"Expected GUI version {expected_version}, got {report.get('version')}")
 
     after = _profile_fingerprint(real_home)
     if before != after:
@@ -188,8 +191,9 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_TIMEOUT_SECONDS,
         help="Seconds to wait for the packaged GUI to report and exit",
     )
+    parser.add_argument("--expected-version")
     args = parser.parse_args(argv)
-    return run_probe(Path(args.exe), timeout=args.timeout)
+    return run_probe(Path(args.exe), timeout=args.timeout, expected_version=args.expected_version)
 
 
 if __name__ == "__main__":

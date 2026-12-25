@@ -201,7 +201,7 @@ def test_update_check_force_reports_available_and_saves():
     result, get_latest = _invoke_update(config, "99.0", "--force")
     assert result.exit_code == 0
     assert "Update available: 99.0" in result.stdout
-    assert "/v99.0" in result.stdout
+    assert "/tag/99.0" in result.stdout
     get_latest.assert_called_once()
     config.save.assert_called_once()
 

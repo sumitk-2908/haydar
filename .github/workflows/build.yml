@@ -6,11 +6,14 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      legacy_upgrade:
+        description: Download verified v0.8.0 executables and run a real profile upgrade on a disposable runner
+        type: boolean
+        default: false
       verify_upstream_pins:
         description: >-
-          Re-download the pinned third-party assets from their real upstreams and
-          check their SHA-256. Opt-in: it contacts live servers, so it must never
-          run as part of the normal test suite.
+          Download and verify pinned assets and MiniLM, then check the extracted ZIP
+          against synthetic TXT, PDF and DOCX files. Contacts live servers.
         type: boolean
         default: false
 
@@ -38,12 +41,15 @@ jobs:
       - name: Type-check
         run: mypy src/haydar
       - name: Run tests
+        env:
+          HF_HUB_OFFLINE: "1"
         run: pytest tests/ -m "not slow" --cov=haydar --cov-fail-under=65
 
   # Opt-in only (workflow_dispatch). No test in the normal suite may contact a
   # live upstream (§16), so the real release URLs and hashes are checked here
   # instead — before a release, deliberately, by a human who asked for it.
   verify-upstream-pins:
+    needs: build
     if: github.event_name == 'workflow_dispatch' && inputs.verify_upstream_pins
     runs-on: windows-latest
     steps:
@@ -51,11 +57,42 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-release
+          path: dist
+      - name: Prepare the opt-in download check
+        run: |
+          pip install -r requirements-lock.txt
+          if ($LASTEXITCODE) { throw "Dependency installation failed" }
+          pip install -e .[ocr]
+          if ($LASTEXITCODE) { throw "Project installation failed" }
+          python scripts/release_checksums.py --verify
       - name: Verify pinned third-party assets against their real upstreams
         run: python scripts/verify_upstream_pins.py
+      - name: Verify real model, packaged retrieval and rollback
+        run: |
+          Expand-Archive -LiteralPath dist/haydar-win-x64.zip -DestinationPath "$env:RUNNER_TEMP/portable"
+          $env:HAYDAR_HOME = "$env:RUNNER_TEMP/model-check"
+          python -c "from haydar.config import MODELS_DIR; from haydar.models import DEFAULT_REPO; from haydar.setup import _default_model_prefetcher; _default_model_prefetcher(DEFAULT_REPO, MODELS_DIR, None, None)"
+          if ($LASTEXITCODE) { throw "Model prefetch failed" }
+          $snapshot = python -c "from haydar.config import MODELS_DIR; from haydar.models import DEFAULT_REPO, local_snapshot; print(local_snapshot(DEFAULT_REPO, MODELS_DIR))"
+          if ($LASTEXITCODE -or !$snapshot -or $snapshot -eq 'None') { throw "Model verification failed" }
+          python scripts/check_package_search.py "$env:RUNNER_TEMP/portable" "$snapshot"
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install "mkdocs-material>=9,<10"
+      - run: mkdocs build --strict
 
   build:
-    needs: test
+    needs: [test, docs]
+    outputs:
+      prerelease: ${{ steps.identity.outputs.prerelease }}
     runs-on: windows-latest
     permissions:
       contents: read
@@ -64,15 +101,22 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - name: Install dependencies
+          python-version: '3.12.10'
+      - name: Install locked Windows build environment
         run: |
-          python -m pip install --upgrade pip
-          if (Test-Path requirements-lock.txt) { pip install -r requirements-lock.txt }
-          pip install -e .[ocr]
-          pip install pyinstaller
+          python -m pip install pip==26.3.1
+          if ($LASTEXITCODE) { throw "pip installation failed" }
+          python -m pip install -r requirements-windows-py312.txt
+          if ($LASTEXITCODE) { throw "Locked dependency installation failed" }
+          python -m pip install --no-deps --no-build-isolation -e .[ocr]
+          if ($LASTEXITCODE) { throw "Project installation failed" }
+          python -m pip check
+      - name: Validate tag, package, source, installer and changelog
+        id: identity
+        if: github.ref_type == 'tag'
+        run: python scripts/check_release.py "$env:GITHUB_REF_NAME" --output "$env:GITHUB_OUTPUT"
       - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
+        run: choco install innosetup --version=6.7.1 --allow-downgrade -y --no-progress
       - name: Fetch ripgrep (verified, bundled into EXE)
         run: python scripts/pull-rg.py
       - name: Build onedir package
@@ -87,8 +131,9 @@ jobs:
         run: python scripts/release_checksums.py
       - name: Smoke-test built CLIs and release assets
         run: |
-          & dist/haydar/haydar-cli.exe --version
-          if ($LASTEXITCODE) { throw "CLI version failed" }
+          $version = python -c "import haydar; print(haydar.__version__)"
+          $cli = & dist/haydar/haydar-cli.exe --version
+          if ($LASTEXITCODE -or "$cli".Trim() -cne "Haydar v$version") { throw "CLI version mismatch" }
           $ocrOutput = & dist/haydar/haydar-cli.exe ocr-status 2>&1
           if ($LASTEXITCODE) { throw "CLI OCR check failed" }
           $ocrOutput | Out-Host
@@ -110,7 +155,24 @@ jobs:
       # probe runs it against a throwaway profile and fails the build on any
       # defect it reports.
       - name: Probe packaged GUI startup (isolated profile)
-        run: python scripts/packaged_startup_probe.py --exe dist/haydar/haydar.exe
+        run: |
+          $version = python -c "import haydar; print(haydar.__version__)"
+          python scripts/packaged_startup_probe.py --exe dist/haydar/haydar.exe --expected-version "$version"
+      - name: Record resolved software inventory and artifact sizes
+        run: |
+          python -m pip inspect --local > dist/environment.json
+          if ($LASTEXITCODE) { throw "Dependency inventory failed" }
+          Get-Item dist/Haydar-Setup-x64.exe,dist/haydar-win-x64.zip | Select-Object Name,Length | ConvertTo-Json > dist/sizes.json
+          (Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe").VersionInfo.FileVersion > dist/compiler.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-inventory
+          path: |
+            dist/environment.json
+            dist/sizes.json
+            dist/compiler.txt
+            requirements-windows-py312.txt
+            THIRD_PARTY_NOTICES.md
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-release
@@ -146,9 +208,11 @@ jobs:
             if ($LASTEXITCODE) { throw "Failed to verify $name" }
           }
       - name: Install Inno Setup for the upgrade fixture
-        run: choco install innosetup -y --no-progress
+        run: choco install innosetup --version=6.7.1 --allow-downgrade -y --no-progress
       - name: Check portable, installed, upgraded and uninstalled states
-        run: ./scripts/installer_lifecycle_probe.ps1
+        env:
+          REAL_UPGRADE: ${{ inputs.legacy_upgrade }}
+        run: ./scripts/installer_lifecycle_probe.ps1 -LegacyUpgrade:($env:REAL_UPGRADE -eq 'true')
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -157,7 +221,7 @@ jobs:
           if-no-files-found: ignore
 
   publish:
-    needs: lifecycle
+    needs: [lifecycle, build]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
@@ -175,6 +239,7 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ fromJSON(needs.build.outputs.prerelease) }}
           fail_on_unmatched_files: true
           files: |
             dist/SHA256SUMS.txt
@@ -190,9 +255,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   deploy-docs:
-    needs: publish
+    needs: [publish, build]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    if: needs.build.outputs.prerelease == 'false'
     permissions:
       contents: write
     steps:

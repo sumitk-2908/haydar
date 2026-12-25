@@ -21,21 +21,21 @@ def test_run_id_filter_adds_placeholder() -> None:
 
 def test_run_id_present_in_index_log(tmp_haydar, caplog) -> None:
     config = HaydarConfig(folders=[], initialized=True)
-    engine = IndexingEngine(config, allow_download=False)
-    engine._store = MagicMock()
+    with IndexingEngine(config, allow_download=False) as engine:
+        engine._store = MagicMock()
 
-    with caplog.at_level(logging.INFO, logger="haydar.indexer.engine"):
-        engine.index_all()
+        with caplog.at_level(logging.INFO, logger="haydar.indexer.engine"):
+            engine.index_all()
 
-    records = [
-        record for record in caplog.records
-        if record.name == "haydar.indexer.engine"
-    ]
-    assert records
-    assert all(
-        re.fullmatch(r"[0-9a-f]{8}", record.run_id)
-        for record in records
-    )
+        records = [
+            record for record in caplog.records
+            if record.name == "haydar.indexer.engine"
+        ]
+        assert records
+        assert all(
+            re.fullmatch(r"[0-9a-f]{8}", record.run_id)
+            for record in records
+        )
 
 
 def test_run_id_is_unique_per_search(monkeypatch) -> None:

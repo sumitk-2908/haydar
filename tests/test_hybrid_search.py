@@ -165,3 +165,62 @@ def test_keyword_search_keeps_first_match_per_path_and_limits_results(tmp_path, 
         ("a.txt", "third hit"),
     ]
     process.wait.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["semantic", "keyword"])
+@pytest.mark.parametrize("query", ["fruit", "FRUIT.txt"])
+def test_exact_filename_outranks_content(tmp_path, tmp_haydar, mode, query, request):
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from haydar.indexer.cache import FileCache
+
+    root = tmp_path / "library"
+    root.mkdir()
+    title = root / "Fruit.txt"
+    other = root / "other.txt"
+    title.write_text("Compass bearings")
+    other.write_text("fruit.txt")
+    with closing(FileCache()) as cache:
+        cache.set(str(title), 1, 16, "a", 1)
+        cache.set(str(other), 1, 5, "b", 1)
+    store = Mock()
+    store.query.return_value = [
+        {"id": str(p), "metadata": {"file_path": str(p)}, "distance": 0.1}
+        for p in (other, title)
+    ]
+    search = HybridSearch(HaydarConfig(folders=[str(root)], excluded_patterns=[]), store=store)
+    if mode == "keyword":
+        request.getfixturevalue("real_rg")
+    results = search.search(query, limit=2, mode=mode)
+    assert results[0].filename == title.name
+    assert results[0].snippet == "Exact filename match"
+    assert [r.filename for r in results] == [title.name, other.name]
+
+
+@pytest.mark.parametrize("mode", ["semantic", "keyword"])
+def test_partial_titles_rank_after_exact_matches(tmp_path, tmp_haydar, mode, request):
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from haydar.indexer.cache import FileCache
+
+    if mode == "keyword":
+        request.getfixturevalue("real_rg")
+    root = tmp_path / "fruit library"
+    root.mkdir()
+    names = ["Summer Fruit Notes.txt", "Fruit basket.txt", "fruit.txt", "other.txt", "fruit secret.txt"]
+    with closing(FileCache()) as cache:
+        for name in names:
+            path = root / name
+            path.write_text("Compass bearings")
+            cache.set(str(path), 1, 16, "a", 1)
+    store = Mock()
+    store.query.return_value = []
+    config = HaydarConfig(folders=[str(root)], excluded_patterns=["fruit secret.txt"])
+    search = HybridSearch(config, store=store)
+    results = search.search("FRUIT", mode=mode)
+    assert [r.filename for r in results] == names[2::-1]
+    assert results[-1].snippet == "Filename match"
+    assert search.search("fruit", mode=mode, limit=1)[0].filename == "fruit.txt"
+    assert search.search("ruit not", mode=mode)[0].filename == names[0]

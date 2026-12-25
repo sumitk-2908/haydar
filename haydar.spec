@@ -31,6 +31,7 @@ hiddenimports = [
     "pynput.keyboard._win32",
     "pynput.mouse._win32",
     "watchdog.observers.read_directory_changes",
+    "watchdog.observers.winapi",
 ]
 
 for pkg in (

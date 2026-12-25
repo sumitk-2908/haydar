@@ -350,3 +350,58 @@ def test_whatsnew_save_failure_keeps_banner_and_previous_version(
         assert window._whatsnew_banner.isVisible()
     finally:
         window.close()
+
+
+def test_query_edits_keep_search_and_footer_in_place(qtbot, tmp_haydar, config):
+    from PySide6.QtWidgets import QApplication
+
+    window = SearchWindow(config)
+    qtbot.addWidget(window)
+    window.show()
+    window.search_timer.setInterval(60000)
+
+    def positions():
+        QApplication.processEvents()
+        return window.search_input.mapToGlobal(window.search_input.rect().center()), window._footer.y()
+
+    window.search_input.setText("fruit")
+    window.on_search_results([SearchResult("fruit.txt", "fruit.txt", "", ".txt", "match", 1, 0)])
+    original = positions()
+    window.search_input.setText("frui")
+    assert positions() == original
+    assert not window._results_current
+    window.on_search_results([])
+    assert positions() == original
+    window.search_input.setText("fruit")
+    assert positions() == original
+    window.search_input.clear()
+    assert window.height() == window.BASE_EMPTY_HEIGHT
+    window.close()
+
+
+def test_search_bar_finds_partial_file_title(qtbot, tmp_haydar, tmp_path):
+    from contextlib import closing
+
+    from haydar.indexer.cache import FileCache
+
+    folder = tmp_path / "documents"
+    folder.mkdir()
+    file = folder / "Summer Fruit Notes.txt"
+    file.write_text("Compass bearings")
+    with closing(FileCache()) as cache:
+        cache.set(str(file), 1, 16, "a", 1)
+    store = MagicMock()
+    store.query.return_value = []
+    config = HaydarConfig(folders=[str(folder)], excluded_patterns=[], initialized=True)
+    config.save()
+    window = SearchWindow(config, store=store)
+    qtbot.addWidget(window)
+    window.show()
+    try:
+        qtbot.keyClicks(window.search_input, "fruit")
+        qtbot.waitUntil(lambda: bool(window.results_list.items))
+        row = window.results_list.items[0]
+        assert row.filename_label.toolTip() == file.name
+        assert row.result.snippet == "Filename match"
+    finally:
+        window.close()

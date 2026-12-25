@@ -210,7 +210,7 @@ def init(
             rprint(
                 f"\n[yellow]{snapshot.ocr_deferred} image(s) are waiting for OCR.[/yellow]"
             )
-            rprint("[dim]Run [bold]haydar-cli.exe ocr install[/bold] to enable image search.[/dim]")
+            rprint("[dim]Install Tesseract 4+ with English data, then run haydar-cli.exe ocr-status.[/dim]")
         rprint("\n[green bold]+ Haydar is ready![/green bold]")
         rprint("[dim]Launch [bold]haydar.exe[/bold] for the floating search window.[/dim]")
         rprint("[dim]Run [bold]haydar-cli.exe search 'query'[/bold] to search from here.[/dim]")
@@ -428,7 +428,7 @@ def status() -> None:
         deferred = dispositions.get("ocr_deferred", 0)
         if deferred:
             rprint(f"\n[yellow]{deferred} image(s) are waiting for OCR.[/yellow]")
-            rprint("[dim]Run `haydar-cli.exe ocr install` to enable image search.[/dim]")
+            rprint("[dim]Install Tesseract 4+ with English data, then run haydar-cli.exe ocr-status.[/dim]")
     except Exception:
         logger.debug("Could not read cache dispositions", exc_info=True)
 
@@ -707,7 +707,7 @@ def ocr_backfill_command() -> None:
     info = detect_tesseract()
     if info.status is not TesseractStatus.FOUND:
         exc = Exception("Text recognition is not available yet.")
-        exc.hint = "Run `haydar-cli.exe ocr install` first."
+        exc.hint = "Install Tesseract 4+ with English data, then run haydar-cli.exe ocr-status."
         _fail(exc)
 
     version_token = f"tesseract-{info.version}" if info.version else "tesseract"
@@ -993,10 +993,10 @@ def _print_init_ocr_status(info: TesseractInfo) -> None:
         rprint("[dim]Reinstall Haydar to restore image text search.[/dim]")
     elif info.status is TesseractStatus.NOT_FOUND:
         rprint("[yellow]Tesseract executable not found. Image OCR disabled.[/yellow]")
-        rprint("[dim]Run `haydar-cli.exe ocr install` to set it up.[/dim]")
+        rprint("[dim]Install Tesseract 4+ with English data, then run haydar-cli.exe ocr-status.[/dim]")
     elif info.status is TesseractStatus.WRONG_VERSION:
         rprint(f"[yellow]⚠ Tesseract {version} found but v4+ required. Image OCR disabled.[/yellow]")
-        rprint("[dim]Run `haydar-cli.exe ocr install` to set up a supported engine.[/dim]")
+        rprint("[dim]Install Tesseract 4+ with English data, then run haydar-cli.exe ocr-status.[/dim]")
     else:
         rprint("[yellow]Tesseract could not be verified. Image OCR disabled; check the Haydar log.[/yellow]")
 

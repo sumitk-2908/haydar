@@ -5,9 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+
+## [0.9.0] - 2026-12-25
 
 ### Changed
+- Windows watching ignores read-only access notifications and schedules catch-up after lost events. Unchanged files avoid repeat embedding.
+- Existing profiles may require a one-time index rebuild. Keep the previous app and a matching profile backup until the new index is verified.
+- Automatic update prompts accept stable releases only and preserve the original download tag. Settings can disable update checks.
+- OCR remains optional. Install Tesseract with English language data separately and run `haydar-cli.exe ocr-status` to check it.
 - Use Ctrl+Tab to switch search modes. Tab and Shift+Tab move focus between controls.
 - Add a SHA-256 manifest and check the installer and extracted portable package before publishing.
 - Documented the installer and portable ZIP, first-run indexing, search modes, configuration, and developer checks.

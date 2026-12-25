@@ -1061,12 +1061,34 @@ class IndexingEngine:
         snapshot._text_bytes += payload.text_bytes
 
     def _reconcile(self, generation: int, snapshot: IndexSnapshot) -> None:
-        """Remove entries for files that are gone, after a proven-complete crawl."""
+        """Remove entries for files that are gone, after a proven-complete crawl.
+
+        A path that reappeared on disk (or was newly replaced) after discovery
+        passed its directory is preserved so reconciliation never discards live
+        user edits; a follow-up scan or queued watcher write indexes its latest
+        content.
+        """
         for stale in self.cache.stale_pages(generation, snapshot.covered_roots):
-            with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, stale):
-                self.store.delete_by_filepaths(stale)
-                self.cache.remove_many(stale)
-            snapshot.deleted += len(stale)
+            to_delete: list[str] = []
+            for path_str in stale:
+                candidate = Path(path_str)
+                try:
+                    resolved = candidate.resolve(strict=True)
+                    still_live = (
+                        candidate.is_file()
+                        and os.path.normpath(str(resolved)) == os.path.normpath(path_str)
+                        and self.config.allows(candidate)
+                    )
+                except OSError:
+                    still_live = False
+                if not still_live:
+                    to_delete.append(path_str)
+            if not to_delete:
+                continue
+            with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, to_delete):
+                self.store.delete_by_filepaths(to_delete)
+                self.cache.remove_many(to_delete)
+            snapshot.deleted += len(to_delete)
 
     def _write_vectors(self, ids, documents, metadatas, count, byte_limit):
         """Slice backend requests within a single journalled file transaction."""
@@ -1126,18 +1148,59 @@ class IndexingEngine:
 
         try:
             file_stat = filepath.stat()
+            abs_path = str(filepath.absolute())
+            category = get_size_category(ext)
+            limit = self.config.size_limits.get(category, 0)
+            if file_stat.st_size <= limit:
+                try:
+                    current_hash = self._compute_hash(filepath)
+                    after_stat = filepath.stat()
+                except OSError:
+                    return WriteOutcome.RETRYABLE
+                cached = self.cache.get(abs_path)
+                if (
+                    after_stat.st_size == file_stat.st_size
+                    and after_stat.st_mtime == file_stat.st_mtime
+                    and cached is not None
+                    and len(current_hash) == 64
+                    and cached.get("file_hash") == current_hash
+                    and cached.get("disposition") in ("indexed", "empty")
+                ):
+                    generation = self.cache.current_generation() or None
+                    if (
+                        cached.get("mtime") != file_stat.st_mtime
+                        or cached.get("size") != file_stat.st_size
+                    ):
+                        self.cache.set(
+                            abs_path,
+                            file_stat.st_mtime,
+                            file_stat.st_size,
+                            current_hash,
+                            int(cached.get("chunk_count") or 0),
+                            disposition=cached["disposition"],
+                            ocr_engine_version=cached.get("ocr_engine_version") or "",
+                            generation=generation,
+                        )
+                    return (
+                        WriteOutcome.APPLIED
+                        if cached["disposition"] == "indexed"
+                        else WriteOutcome.EMPTY
+                    )
+
             discovered = DiscoveredFile(
                 path=filepath, mtime=file_stat.st_mtime, size=file_stat.st_size
             )
             _ = self.store
             result = self._extract_worker(discovered, self.config, force=True)
             if result.disposition is Disposition.OCR_DEFERRED:
+                generation = self.cache.current_generation() or None
                 with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, [str(filepath)]):
-                    self.store.delete_by_filepath(str(filepath.absolute()))
+                    self.store.delete_by_filepath(abs_path)
                     self.cache.set(
-                        str(filepath.absolute()), result.mtime, result.size,
+                        abs_path, result.mtime, result.size,
                         result.file_hash, 0, disposition="ocr_deferred",
                         ocr_engine_version=result.ocr_engine_version,
+                        generation=generation,
                     )
                 return WriteOutcome.DEFERRED
             if result.disposition is Disposition.TRANSIENT_ERROR:
@@ -1146,11 +1209,11 @@ class IndexingEngine:
                 self.remove_file(filepath)
                 return WriteOutcome.PERMANENT
 
-            abs_path = str(filepath.absolute())
             ids, documents, metadatas = _build_chunk_payload(
                 abs_path, result, result.mtime
             )
 
+            generation = self.cache.current_generation() or None
             with self._acquire_index_lock(blocking=True), journal(self.cache.db_path.parent, [abs_path]):
                 self.store.delete_by_filepath(abs_path)
                 limits = _Batch(self.config)
@@ -1159,6 +1222,7 @@ class IndexingEngine:
                     abs_path, result.mtime, result.size, result.file_hash, len(ids),
                     disposition="indexed" if ids else "empty",
                     ocr_engine_version=result.ocr_engine_version,
+                    generation=generation,
                 )
             return WriteOutcome.APPLIED if ids else WriteOutcome.EMPTY
         except Exception:

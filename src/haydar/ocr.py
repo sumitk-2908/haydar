@@ -703,6 +703,10 @@ class OcrProvisioner:
         try:
             response = self._opener(request, timeout=NETWORK_TIMEOUT_SECONDS)
         except (urllib.error.URLError, OSError, ValueError) as exc:
+            # HTTPError owns the response even though urlopen raised before
+            # returning it to the normal closing block below.
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             # Offline is retryable: the user can click again with a connection.
             raise OcrProvisionError(
                 f"Could not reach the download server: {exc}",

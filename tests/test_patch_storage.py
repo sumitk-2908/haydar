@@ -56,8 +56,10 @@ def test_persistent_scope_and_text(tmp_path, persistent_store):
     doc.add_paragraph("Readable résumé")
     doc.add_table(rows=1, cols=1).cell(0, 0).text = "table marker"
     doc.save(str(a / "sample.docx"))
-    for tail in ("alpha", "bravo"):
-        (child / f"{tail}.txt").write_text("x" * 8192 + tail)
+    # Keep search terms out of filenames so we exercise content snippets.
+    tails = {"first.txt": "alpha", "second.txt": "bravo"}
+    for filename, tail in tails.items():
+        (child / filename).write_text("x" * 8192 + tail)
     config = HaydarConfig(excluded_patterns=[], folders=list(map(str, (a, child, b))))
     search = HybridSearch(config, store=persistent_store)
     with IndexingEngine(config, store=persistent_store) as engine:
@@ -65,9 +67,9 @@ def test_persistent_scope_and_text(tmp_path, persistent_store):
         assert len(engine.cache.get_all_filepaths()) == 3
         results = {r.filename: r.snippet for r in search.search("marker")}
         assert "table marker" in results["sample.docx"]
-        for tail in ("alpha", "bravo"):
+        for filename, tail in tails.items():
             snippets = {r.filename: r.snippet for r in search.search(tail)}
-            assert tail in snippets[f"{tail}.txt"]
+            assert tail in snippets[filename]
         config.folders = [str(b)]
         assert all(Path(r.file_path).is_relative_to(b) for r in search.search("marker"))
         for force in (False, True):

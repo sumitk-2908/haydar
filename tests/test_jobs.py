@@ -11,6 +11,8 @@ from haydar.config import HaydarConfig
 from haydar.indexer.engine import IndexSnapshot, JobKind, JobOutcome, JobPhase
 from haydar.indexer.jobs import IndexJobCoordinator
 
+pytestmark = pytest.mark.usefixtures("tmp_haydar")
+
 
 class _FakeEngine:
     """An engine whose run outcome and timing the test controls."""

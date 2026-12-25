@@ -312,6 +312,9 @@ def test_no_init_ocr_message_mentions_a_package_manager_or_path(info):
         _print_init_ocr_status(info)
 
     rendered = " ".join(str(call.args[0]) for call in printed.call_args_list)
+    assert "ocr install" not in rendered
+    if info.status in (TesseractStatus.NOT_FOUND, TesseractStatus.WRONG_VERSION):
+        assert "English data" in rendered and "ocr-status" in rendered
     assert not any(phrase in rendered for phrase in FORBIDDEN_PHRASES)
 
 

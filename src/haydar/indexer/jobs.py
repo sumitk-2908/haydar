@@ -88,6 +88,9 @@ class IndexJobCoordinator:
         self._terminal.set()
         self._retried_this_launch = False
         self._catch_up_pending = False
+        self._catch_up_requests = 0
+        self._catch_up_runs = 0
+        self._last_catch_up_at: float | None = None
 
     def _default_engine_factory(self, cfg: HaydarConfig) -> IndexingEngine:
         store = self._store_provider() if self._store_provider is not None else None
@@ -158,11 +161,31 @@ class IndexJobCoordinator:
         self._publish(IndexSnapshot(kind=JobKind.INCREMENTAL, phase=JobPhase.FAILED,
                                     outcome=JobOutcome.FAILED, error_message=reason))
 
-    def catch_up(self) -> str:
+    def diagnostics(self) -> dict[str, object]:
+        """Return bounded, thread-safe job and catch-up diagnostics."""
         with self._lock:
+            return {
+                "is_running": self.is_running,
+                "run_id": self._run_id,
+                "kind": self._snapshot.kind.value if self._snapshot.kind else None,
+                "phase": self._snapshot.phase.value if self._snapshot.phase else None,
+                "outcome": self._snapshot.outcome.value if self._snapshot.outcome else None,
+                "catch_up_pending": self._catch_up_pending,
+                "catch_up_requests": self._catch_up_requests,
+                "catch_up_runs": self._catch_up_runs,
+                "last_catch_up_at": self._last_catch_up_at,
+            }
+
+    def catch_up(self) -> str:
+        import time
+
+        with self._lock:
+            self._catch_up_requests += 1
             if self.is_running:
                 self._catch_up_pending = True
                 return self._run_id or ""
+            self._catch_up_runs += 1
+            self._last_catch_up_at = time.time()
             return self._start(kind=JobKind.INCREMENTAL, force=False, authoritative=True)
 
     def start_ocr_backfill(self, ocr_version: str) -> str:
@@ -332,7 +355,12 @@ class IndexJobCoordinator:
                     logger.exception("Index snapshot subscriber failed")
             terminal.set()
             with self._lock:
-                if self._catch_up_pending and not self._changing_settings:
+                if (
+                    self._catch_up_pending
+                    and not self._changing_settings
+                    and not self._control.pause_requested
+                    and not self._control.cancel_requested
+                ):
                     self._catch_up_pending = False
                     self.catch_up()
 

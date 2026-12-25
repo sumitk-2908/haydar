@@ -150,3 +150,108 @@ def test_benchmark_rejects_incomplete_corpus_before_queries(tmp_path, monkeypatc
     (corpus / "blank.txt").write_text("  ")
     with pytest.raises(RuntimeError, match="Incomplete benchmark"):
         bench_index.main(["--corpus", str(corpus)])
+
+
+# -- Phase I.3 durable desktop benchmark tests ------------------------------
+
+
+def _load_bench_desktop():
+    script_path = Path(__file__).parents[1] / "scripts" / "bench_desktop.py"
+    spec = importlib.util.spec_from_file_location("bench_desktop", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["bench_desktop"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_atomic_checkpoint_preserves_prior_file_when_interrupted(tmp_path, monkeypatch):
+    import json
+
+    bench_desktop = _load_bench_desktop()
+    target = tmp_path / "10000-1.partial.json"
+    bench_desktop.atomic_write_json(target, {"status": "running", "sample": 1})
+    assert json.loads(target.read_text(encoding="utf8")) == {
+        "status": "running",
+        "sample": 1,
+    }
+
+    def boom(_src, _dst):
+        raise OSError("simulated interruption")
+
+    monkeypatch.setattr(bench_desktop.os, "replace", boom)
+    with pytest.raises(OSError, match="simulated interruption"):
+        bench_desktop.atomic_write_json(target, {"status": "running", "sample": 2})
+
+    assert json.loads(target.read_text(encoding="utf8")) == {
+        "status": "running",
+        "sample": 1,
+    }
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_failure_during_soak_retains_partial_metrics_and_no_final_json(tmp_path):
+    import json
+
+    bench_desktop = _load_bench_desktop()
+    paths = bench_desktop.artifact_paths(tmp_path, "10000-1")
+    report = {
+        "status": "running",
+        "run_id": "10000-1",
+        "desktop": {
+            "elapsed_seconds": 120.0,
+            "completion_percent": 50.0,
+            "growth": [{"seconds": 60.0, "rss": 100, "disk": 50, "cpu": 1.0}],
+        },
+    }
+    bench_desktop.atomic_write_json(paths["partial"], report)
+    bench_desktop.record_failure(
+        paths,
+        report,
+        stage="soak",
+        exc=RuntimeError("Watcher missed a soak edit"),
+        extra={
+            "expected_hash": "a" * 64,
+            "actual_hash": "b" * 64,
+            "deadline_seconds": 60.0,
+        },
+    )
+
+    partial = json.loads(paths["partial"].read_text(encoding="utf8"))
+    failure = json.loads(paths["failure"].read_text(encoding="utf8"))
+    assert partial["status"] == "failed"
+    assert len(partial["desktop"]["growth"]) == 1
+    assert failure["status"] == "failed"
+    assert failure["expected_hash"] == "a" * 64
+    assert failure["actual_hash"] == "b" * 64
+    assert failure["deadline_seconds"] == 60.0
+    assert failure["sample_count"] == 1
+    assert paths["events"].exists()
+    assert not paths["final"].exists()
+
+
+def test_resource_summary_reports_normalized_cpu_medians_and_thresholds():
+    bench_desktop = _load_bench_desktop()
+    mib = 1024 * 1024
+    growth = [
+        {"seconds": 0.0, "rss": 500 * mib, "disk": 40 * mib, "cpu": 12.0, "cpu_normalized": 1.0, "phase": "idle"},
+        {"seconds": 3600.0, "rss": 520 * mib, "disk": 41 * mib, "cpu": 36.0, "cpu_normalized": 3.0, "phase": "idle"},
+        {"seconds": 7200.0, "rss": 540 * mib, "disk": 42 * mib, "cpu": 36.0, "cpu_normalized": 3.0, "phase": "watcher_recovery"},
+    ]
+    summary = bench_desktop.compute_resource_summary(
+        growth,
+        logical_cpus=12,
+        idle_cpu_normalized_percent=3.0,
+        unexpected_watcher_drops=0,
+        missed_scheduled_edits=0,
+        unhandled_exceptions=0,
+        stuck_processes_after_shutdown=0,
+    )
+    assert summary["window_label"] == "hour"
+    assert summary["rss_growth_mib_per_hour"] == pytest.approx(20.0)
+    assert summary["disk_growth_mib_per_hour"] == pytest.approx(1.0)
+    assert summary["thresholds"]["sustained_rss_growth_mib_per_hour"]["triggered"] is True
+    assert summary["thresholds"]["steady_state_normalized_cpu_percent"]["triggered"] is True
+    assert summary["thresholds"]["unexpected_watcher_drops"]["triggered"] is False
+    assert "idle" in summary["phase_medians"]
+    assert "watcher_recovery" in summary["phase_medians"]

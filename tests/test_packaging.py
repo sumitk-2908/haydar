@@ -199,6 +199,19 @@ def test_the_report_names_every_import_a_packaged_gui_needs():
         assert name in REQUIRED_IMPORTS
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows observer backend")
+def test_probe_rejects_incompatible_watchdog(monkeypatch):
+    from haydar.startup_probe import build_report
+
+    def incompatible():
+        raise TypeError("unsupported notify_filter")
+
+    monkeypatch.setattr("haydar.indexer.watcher.create_observer", incompatible)
+    report = build_report(view="search", setup_started=False)
+    assert not report.ok
+    assert "unsupported notify_filter" in report.errors[0]
+
+
 def test_the_report_round_trips_through_json(tmp_path):
     from haydar.startup_probe import StartupReport, write_report
 
@@ -287,6 +300,8 @@ def test_the_gui_entry_point_reaches_onboarding_in_an_isolated_profile(tmp_path)
 
     completed = subprocess.run(
         [sys.executable, "-c", "from haydar.gui_main import main; main()"],
+        # Match the windowed executable even when pytest inherited a console.
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         env=env,
         capture_output=True,
         text=True,
@@ -298,6 +313,9 @@ def test_the_gui_entry_point_reaches_onboarding_in_an_isolated_profile(tmp_path)
     assert report_path.is_file(), completed.stderr[-2000:]
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     assert payload["view"] == "onboarding"
+    from haydar import __version__
+
+    assert payload["version"] == __version__
     assert payload["setup_started"] is True
     assert payload["import_failures"] == []
     assert payload["console"] is False

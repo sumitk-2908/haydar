@@ -1,5 +1,9 @@
 # Known Gaps
 
+## Release readiness
+
+The development build still needs an eight-hour watcher run, clean Windows 10 and 11 package checks, a verified flat-install upgrade and rollback rehearsal, OS-level network denial, physical mixed-DPI and Narrator checks, dependency advisory review and a seven-day candidate pilot. The instrumented offline probe covers Python socket calls. The registration fixture alone cannot demonstrate a real profile migration. See the [compatibility and recovery guide](docs/compatibility.md) before upgrading.
+
 Deliberate omissions, so a future contributor does not re-derive a decision that
 was already made and recorded. Each entry states what is missing, why, and what
 would have to change for it to be revisited.

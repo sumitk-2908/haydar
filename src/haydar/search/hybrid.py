@@ -4,10 +4,12 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -119,6 +121,56 @@ class HybridSearch:
             self._store = VectorStore(self.config)
         return self._store
 
+    def _filename_matches(self, query: str, limit: int, cancel: threading.Event) -> list[SearchResult]:
+        """Rank exact filenames above title prefixes and other title matches."""
+        from haydar.search.generations import RepairRequired, active_dir
+
+        key = query.strip().casefold()
+        exact: list[SearchResult] = []
+        prefixes: list[SearchResult] = []
+        partial: list[SearchResult] = []
+        seen: set[str] = set()
+        try:
+            cache = active_dir() / "haydar_cache.db"
+            if not cache.is_file():
+                return []
+            with closing(sqlite3.connect(cache.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                db.set_progress_handler(lambda: int(cancel.is_set()), 1000)
+                # SQLite lower() only handles ASCII. Verify the basename in Python.
+                sql = "SELECT filepath, mtime FROM file_cache"
+                args = ()
+                if key.isascii():
+                    sql += " WHERE instr(lower(filepath), ?) > 0"
+                    args = (key,)
+                for raw, mtime in db.execute(sql, args):
+                    if cancel.is_set():
+                        break
+                    path = Path(raw)
+                    stem = path.stem.casefold()
+                    if key in (path.name.casefold(), stem):
+                        bucket = exact
+                    elif stem.startswith(key):
+                        bucket = prefixes
+                    elif key in stem:
+                        bucket = partial
+                    else:
+                        continue
+                    if len(bucket) >= limit or identity(raw) in seen or not self.config.allows(path):
+                        continue
+                    seen.add(identity(raw))
+                    bucket.append(SearchResult(
+                        file_path=raw, filename=path.name, folder=str(path.parent),
+                        file_type=path.suffix,
+                        snippet="Exact filename match" if bucket is exact else "Filename match",
+                        score=1.0 if bucket is exact else 0.9,
+                        modified_time=float(mtime or 0),
+                    ))
+                    if len(exact) >= limit:
+                        break
+        except (sqlite3.Error, OSError, RepairRequired):
+            logger.debug("Filename lookup unavailable", exc_info=True)
+        return (exact + prefixes + partial)[:limit]
+
     def events(
         self,
         query: str,
@@ -136,11 +188,17 @@ class HybridSearch:
             if limit < 1:
                 raise SearchError("The result limit must be positive.")
             if query.strip() and self.config.roots() and not cancel.is_set():
-                if mode == "keyword":
+                titles = self._filename_matches(query, limit, cancel)
+                if mode not in ("keyword", "semantic"):
+                    raise SearchError("Unknown search mode.")
+                if len(titles) >= limit or cancel.is_set():
+                    results = titles
+                elif mode == "keyword":
                     results, warnings = yield from self._stream_ripgrep(
-                        query, limit, cancel, token
+                        query, limit, cancel, token, titles
                     )
                 elif mode == "semantic":
+                    title_paths = {identity(r.file_path) for r in titles}
                     budget = 4096
                     size = min(limit * 3, budget)
                     while not cancel.is_set():
@@ -156,7 +214,8 @@ class HybridSearch:
                                 Path((r.get("metadata") or {}).get("file_path") or "")
                             )
                         ]
-                        results = self._merge_and_format([], allowed, query, limit)
+                        content = self._merge_and_format([], allowed, query, limit)
+                        results = (titles + [r for r in content if identity(r.file_path) not in title_paths])[:limit]
                         if (
                             len(results) >= limit
                             or len(rows) < size
@@ -164,8 +223,6 @@ class HybridSearch:
                         ):
                             break
                         size = min(size * 2, budget)
-                else:
-                    raise SearchError("Unknown search mode.")
             if not cancel.is_set():
                 self.config.refresh_scope()
                 results = [r for r in results if self.config.allows(Path(r.file_path))]
@@ -182,7 +239,7 @@ class HybridSearch:
         else:
             yield SearchEvent(token, "complete", results, warnings)
 
-    def _stream_ripgrep(self, query, limit, cancel, token):
+    def _stream_ripgrep(self, query, limit, cancel, token, titles):
         from haydar.config import HAYDAR_DIR, contains, get_rg_path
 
         roots = [
@@ -244,8 +301,8 @@ class HybridSearch:
 
         reader = threading.Thread(target=drain)
         monitor = threading.Thread(target=interrupt)
-        results = []
-        seen: set[str] = set()
+        results = titles.copy()
+        seen = {identity(r.file_path) for r in titles}
         last = time.monotonic()
         code = 0
         try:

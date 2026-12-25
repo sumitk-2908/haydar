@@ -124,7 +124,23 @@ Both runs used the same 1,000 files, local MiniLM and persistent Chroma on Windo
 | [Before limiting inference slices](benchmarks/offscreen-before.json) | 357 ms | 2,173 ms | 107 ms | 2.27 s |
 | [16 chunks per inference call](benchmarks/offscreen-after.json) | 291 ms | 586 ms | 103 ms | 2.12 s |
 
-The second run took 16.52 seconds to index, committed the first batch at 8.72 seconds and peaked at 678 MiB RSS during indexing. The first semantic query after a fresh GUI launch took 7.80 seconds. The 10k native focus and latency targets, repeatability, and eight-hour memory and disk growth remain unverified. Keep the release budgets provisional.
+The second run took 16.52 seconds to index, committed the first batch at 8.72 seconds and peaked at 678 MiB RSS during indexing. The first semantic query after a fresh GUI launch took 7.80 seconds.
+
+### Native Windows measurements, 25 December 2026
+
+Windows 11 x64, 15.65 GiB RAM, Intel family 6 model 186, 12 logical CPUs, Python 3.12.10, CPU-only MiniLM revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41` and persistent Chroma. The working tree included changes on top of `4165295`. All nine runs indexed the expected file count and exited cleanly. Each latency column gives the median of three per-run p95 values in milliseconds, with 100 observations per run.
+
+| Files | Focus | Warm result | Preview | During indexing | Index time (s) | Indexing peak RSS (MiB) | Desktop RSS (MiB) | Database after load (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 24.15 | 327.23 | 105.38 | 659.00 | 14.62 | 672.02 | 830.53 | 22.41 |
+| 5,000 | 23.73 | 302.88 | 104.58 | 667.93 | 48.73 | 693.78 | 845.48 | 38.02 |
+| 10,000 | 18.37 | 292.27 | 105.26 | 638.43 | 89.86 | 708.06 | 860.21 | 57.58 |
+
+At 10k the median cold focus took 783 ms and the first query took 9.01 s. First commit took 6.16 s, pause acknowledgement 939 ms and quit 1.32 s. Before the watcher changes, median warm and concurrent p95 were 309 and 672 ms, and indexing took 88.05 s. Idle CPU samples now follow a 15-second settling period, so they cannot isolate the effect of the watcher change.
+
+For this exact 10k corpus and machine, investigate a three-run median above 91 s indexing, 710 MiB peak indexing RSS, 861 MiB desktop RSS or 58 MiB loaded database size. These review thresholds round the largest observed post-change run up to the next whole unit. They are sensitive to machine load. Repeat the matrix before treating an overage as a regression.
+
+The 15-minute and three-hour runs verified 15/15 and 180/180 edits respectively. The longer run had zero queue drops, OS overflows or writer failures. Verification averaged 2.06 s and peaked at 4.55 s. Median normalized idle CPU was 0.14%. The fitted RSS trend was +3.21 MiB/hour and database growth was zero. The eight-hour check is still pending.
 
 ## Indexing results
 

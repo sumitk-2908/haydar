@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from haydar import __version__
 from haydar.config import HAYDAR_DIR, STARTUP_PROBE_ENV_VAR
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,11 @@ REQUIRED_IMPORTS: tuple[str, ...] = (
     "pytesseract",
     "PIL.Image",
     "watchdog.observers",
+    *(
+        ("watchdog.observers.winapi", "watchdog.observers.read_directory_changes")
+        if sys.platform == "win32"
+        else ()
+    ),
     "pynput.keyboard",
 )
 
@@ -168,6 +174,7 @@ class StartupReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": REPORT_SCHEMA_VERSION,
+            "version": __version__,
             "ok": self.ok,
             "view": self.view,
             "setup_started": self.setup_started,
@@ -192,7 +199,7 @@ def build_report(
     setup_detail: str = "",
 ) -> StartupReport:
     """Collect the report for a startup that reached ``view``."""
-    return StartupReport(
+    report = StartupReport(
         view=view,
         setup_started=setup_started,
         setup_phase=setup_phase,
@@ -204,6 +211,15 @@ def build_report(
         keyword_search=_keyword_search_status(),
         ocr_manifest=_ocr_manifest_status(),
     )
+    if sys.platform == "win32":
+        # Import success alone misses incompatible watchdog constructor APIs.
+        try:
+            from haydar.indexer.watcher import create_observer
+
+            create_observer()
+        except Exception as exc:
+            report.errors.append(f"Windows observer: {type(exc).__name__}: {exc}")
+    return report
 
 
 def write_report(report: StartupReport, destination: Path | None = None) -> Path | None:

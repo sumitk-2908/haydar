@@ -32,10 +32,10 @@ VERSION = "14.1.0"
 # SHA-256 checksums from the ripgrep 14.1.0 release. Keep in sync with VERSION.
 CHECKSUMS: dict[str, str] = {
     "ripgrep-14.1.0-x86_64-pc-windows-msvc.zip": "fe4f75edfaa50f0d4fecbf47696b7629f3449c9c2c5a4da828753139e5a2e203",
-    "ripgrep-14.1.0-x86_64-unknown-linux-musl.tar.gz": "7d44ecba4e88ce6f5e3d7cb834f3c7e7b8c8d810c9c395bcfe83c0722cc7bcfd",
-    "ripgrep-14.1.0-aarch64-unknown-linux-musl.tar.gz": "d26e4e37ce74a2ff7bb6cba5f54388e2c0b497b7193630f952f4cda1bcda2c47",
-    "ripgrep-14.1.0-x86_64-apple-darwin.tar.gz": "e2f18390bbf8159d28bb5a6435bdcd01ee22513ba9ff18a0026e6ec1d604e0e5",
-    "ripgrep-14.1.0-aarch64-apple-darwin.tar.gz": "1de54bd9cf1ef45cf1f31f9ffdc9e95cb50438b46e30eb8a61ce587ec62fdb0b",
+    "ripgrep-14.1.0-x86_64-unknown-linux-musl.tar.gz": "f84757b07f425fe5cf11d87df6644691c644a5cd2348a2c670894272999d3ba7",
+    "ripgrep-14.1.0-aarch64-unknown-linux-gnu.tar.gz": "c8c210b99844fbf16b7a36d1c963e8351bca5ff2dd7c788f5fba4ac18ba8c60d",
+    "ripgrep-14.1.0-x86_64-apple-darwin.tar.gz": "4d882fc945e5a9b6080a5c0506f7fe4aaea191c1865355428dd4bfa096f974b5",
+    "ripgrep-14.1.0-aarch64-apple-darwin.tar.gz": "fc59ca3eaa5b5bcfa1488eeb80291bad0e8e2842e05d4400fc7b29d5ee4bd26b",
 }
 
 _BASE_URL = "https://github.com/BurntSushi/ripgrep/releases/download"
@@ -58,7 +58,7 @@ def get_release_asset() -> str:
         return f"ripgrep-{VERSION}-x86_64-pc-windows-msvc.zip"
     if system == "linux":
         if machine in ("aarch64", "arm64"):
-            return f"ripgrep-{VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            return f"ripgrep-{VERSION}-aarch64-unknown-linux-gnu.tar.gz"
         return f"ripgrep-{VERSION}-x86_64-unknown-linux-musl.tar.gz"
     if system == "darwin":
         if machine in ("arm64", "aarch64"):
