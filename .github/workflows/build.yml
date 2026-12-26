@@ -160,10 +160,10 @@ jobs:
           python scripts/packaged_startup_probe.py --exe dist/haydar/haydar.exe --expected-version "$version"
       - name: Record resolved software inventory and artifact sizes
         run: |
-          python -m pip inspect --local > dist/environment.json
+          python -c "import os, pathlib, subprocess, sys; env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}; data = subprocess.check_output([sys.executable, '-m', 'pip', 'inspect', '--local'], env=env); pathlib.Path('dist/environment.json').write_bytes(data)"
           if ($LASTEXITCODE) { throw "Dependency inventory failed" }
-          Get-Item dist/Haydar-Setup-x64.exe,dist/haydar-win-x64.zip | Select-Object Name,Length | ConvertTo-Json > dist/sizes.json
-          (Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe").VersionInfo.FileVersion > dist/compiler.txt
+          Get-Item dist/Haydar-Setup-x64.exe,dist/haydar-win-x64.zip | Select-Object Name,Length | ConvertTo-Json | Set-Content -Path dist/sizes.json -Encoding utf8
+          (Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe").VersionInfo.FileVersion | Set-Content -Path dist/compiler.txt -Encoding utf8
       - uses: actions/upload-artifact@v4
         with:
           name: build-inventory
