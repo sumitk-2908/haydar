@@ -1,0 +1,1625 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Fast, local semantic file search for Windows">
+      
+      
+      
+        <link rel="canonical" href="https://sumitk-2908.github.io/haydar/performance/">
+      
+      
+        <link rel="prev" href="../compatibility/">
+      
+      
+        <link rel="next" href="../architecture/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Performance - Haydar</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="cyan">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#performance" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="Haydar" class="md-header__button md-logo" aria-label="Haydar" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Haydar
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Performance
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/sumitk-2908/haydar" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    sumitk-2908/haydar
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../installation/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Installation
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../quick-start/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Quick Start
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../configuration/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../compatibility/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Compatibility and recovery
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    <li class="md-tabs__item md-tabs__item--active">
+      <a href="./" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../architecture/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Architecture
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="https://github.com/sumitk-2908/haydar/blob/master/CHANGELOG.md" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Changelog
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="https://github.com/sumitk-2908/haydar/blob/master/THIRD_PARTY_NOTICES.md" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Third-party notices
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="https://github.com/sumitk-2908/haydar/blob/master/CONTRIBUTING.md" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Contributing
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="https://github.com/sumitk-2908/haydar/blob/master/SECURITY.md" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Security
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="Haydar" class="md-nav__button md-logo" aria-label="Haydar" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Haydar
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/sumitk-2908/haydar" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    sumitk-2908/haydar
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quick-start/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick Start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compatibility/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compatibility and recovery
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#benchmark-modes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmark modes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#historical-test-environment" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Historical test environment
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reproduction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reproduction
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#frozen-retrieval-comparison" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Frozen retrieval comparison
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#desktop-measurements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Desktop measurements
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Desktop measurements">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#offscreen-smoke-measurements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Offscreen smoke measurements
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#native-windows-measurements-25-december-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Native Windows measurements, 25 December 2026
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#indexing-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Indexing results
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Indexing results">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#phase-0-batch-size-sweep-real-store-200-synthetic-docs-16-kb-avg-223-chunks-8-workers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 0 batch-size sweep (real store, 200 synthetic docs, ~1.6 KB avg, 223 chunks, 8 workers)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#phase-0-worker-count-sweep-mocked-store-1000-synthetic-docs-1092-chunks-batch-size-128" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 0 worker-count sweep (mocked store, 1,000 synthetic docs, 1,092 chunks, batch size 128)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#mocked-pipeline-1000-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Mocked pipeline, 1,000 files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#real-end-to-end-indexing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Real end-to-end indexing
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#semantic-search-latency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Semantic search latency
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#publication-rule" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Publication rule
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://github.com/sumitk-2908/haydar/blob/master/CHANGELOG.md" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://github.com/sumitk-2908/haydar/blob/master/THIRD_PARTY_NOTICES.md" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Third-party notices
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://github.com/sumitk-2908/haydar/blob/master/CONTRIBUTING.md" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://github.com/sumitk-2908/haydar/blob/master/SECURITY.md" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Security
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#benchmark-modes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmark modes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#historical-test-environment" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Historical test environment
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reproduction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reproduction
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#frozen-retrieval-comparison" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Frozen retrieval comparison
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#desktop-measurements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Desktop measurements
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Desktop measurements">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#offscreen-smoke-measurements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Offscreen smoke measurements
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#native-windows-measurements-25-december-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Native Windows measurements, 25 December 2026
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#indexing-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Indexing results
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Indexing results">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#phase-0-batch-size-sweep-real-store-200-synthetic-docs-16-kb-avg-223-chunks-8-workers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 0 batch-size sweep (real store, 200 synthetic docs, ~1.6 KB avg, 223 chunks, 8 workers)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#phase-0-worker-count-sweep-mocked-store-1000-synthetic-docs-1092-chunks-batch-size-128" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 0 worker-count sweep (mocked store, 1,000 synthetic docs, 1,092 chunks, batch size 128)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#mocked-pipeline-1000-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Mocked pipeline, 1,000 files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#real-end-to-end-indexing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Real end-to-end indexing
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#semantic-search-latency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Semantic search latency
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#publication-rule" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Publication rule
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="performance">Performance</h1>
+<p>Use the benchmark harness to measure indexing time, memory, database size and
+semantic query latency. The historical runs below document tuning decisions.
+They do not establish a latency guarantee for this checkout.</p>
+<h2 id="benchmark-modes">Benchmark modes</h2>
+<p><a href="https://github.com/sumitk-2908/haydar/blob/master/scripts/bench_index.py"><code>scripts/bench_index.py</code></a> has two explicit modes:</p>
+<ul>
+<li><strong>Mocked store</strong> (the default) measures filesystem crawl, extraction, chunking,
+  and batching. It excludes embeddings and ChromaDB writes, so its output must
+  not support an end-to-end indexing or search claim.</li>
+<li><strong>Real store</strong> uses the configured sentence-transformers model and persistent
+  ChromaDB. It measures clean indexing runs, resulting database size, and one
+  cold plus 30 warm semantic first-result queries.</li>
+</ul>
+<p>Peak RSS is sampled every 20 ms with <code>psutil</code> when available. If <code>psutil</code> is not
+installed, the script labels the value as Python heap measured by <code>tracemalloc</code>;
+that fallback is not comparable to process RSS.</p>
+<h2 id="historical-test-environment">Historical test environment</h2>
+<p>The earlier tuning runs recorded the following environment. Include the same details with any new results.</p>
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Haydar version/commit</td>
+<td><code>0.8.0</code> (<code>381ecc0</code>)</td>
+</tr>
+<tr>
+<td>Windows version</td>
+<td><code>Windows-11-10.0.26300-SP0</code></td>
+</tr>
+<tr>
+<td>Python version</td>
+<td><code>3.12.10</code></td>
+</tr>
+<tr>
+<td>CPU</td>
+<td><code>Intel64 Family 6 Model 186 Stepping 2, GenuineIntel</code> (12 logical CPUs)</td>
+</tr>
+<tr>
+<td>Installed RAM</td>
+<td><code>15.6 GB</code></td>
+</tr>
+<tr>
+<td>GPU used</td>
+<td>No (CPU only)</td>
+</tr>
+<tr>
+<td>Embedding model</td>
+<td><code>all-MiniLM-L6-v2</code></td>
+</tr>
+<tr>
+<td>Power mode and background workload</td>
+<td>Phase 0 isolated-subprocess sweep (note: hybrid P/E-core clock variance observed between ~7.4 s and ~24 s model load)</td>
+</tr>
+</tbody>
+</table>
+<p>Use a fixed, representative and non-sensitive corpus. Record its file-type mix,
+total bytes, and the exact query file. Do not compare runs made from different
+corpora as though corpus size were the only variable.</p>
+<h2 id="reproduction">Reproduction</h2>
+<p>Install the project and optional RSS sampler in a clean environment:</p>
+<div class="highlight"><pre><span></span><code><span class="n">python</span> <span class="n">-m</span> <span class="n">pip</span> <span class="n">install</span> <span class="n">-e</span> <span class="s2">".[dev,ocr]"</span>
+<span class="n">python</span> <span class="n">-m</span> <span class="n">pip</span> <span class="n">install</span> <span class="n">psutil</span>
+</code></pre></div>
+<p>Start with a small pipeline check. The generator creates random text files
+from 1 KiB to 512 KiB each, so a large matrix can use substantial space.</p>
+<div class="highlight"><pre><span></span><code><span class="n">python</span> <span class="n">scripts</span><span class="p">/</span><span class="n">bench_index</span><span class="p">.</span><span class="n">py</span> <span class="p">-</span><span class="n">-store</span> <span class="n">mocked</span> <span class="p">-</span><span class="n">-files</span> <span class="n">10</span> <span class="p">-</span><span class="n">-repeat</span> <span class="n">1</span>
+</code></pre></div>
+<p>For a larger comparison, vary the batch target across 64, 128 and 256.
+The engine caps its ramp at 256, so higher values do not test a higher
+steady-state target. Larger files use multiple requests under one journal entry.</p>
+<p>Run the backend benchmark against a read-only corpus. Use a dedicated data
+directory. Each repeat uses a fresh child directory and can copy a preloaded
+model cache from the supplied directory.</p>
+<div class="highlight"><pre><span></span><code><span class="n">python</span> <span class="n">scripts</span><span class="p">/</span><span class="n">bench_index</span><span class="p">.</span><span class="n">py</span> <span class="p">-</span><span class="n">-store</span> <span class="n">real</span> <span class="p">`</span>
+  <span class="p">-</span><span class="n">-corpus</span> <span class="n">C</span><span class="p">:\</span><span class="n">benchmarks</span><span class="p">\</span><span class="n">haydar-corpus</span><span class="p">-</span><span class="n">10000</span> <span class="p">`</span>
+  <span class="p">-</span><span class="n">-data-dir</span> <span class="n">C</span><span class="p">:\</span><span class="n">benchmarks</span><span class="p">\</span><span class="n">haydar-data</span> <span class="p">`</span>
+  <span class="p">-</span><span class="n">-queries</span> <span class="n">C</span><span class="p">:\</span><span class="n">benchmarks</span><span class="p">\</span><span class="n">queries</span><span class="p">.</span><span class="n">txt</span> <span class="p">`</span>
+  <span class="p">-</span><span class="n">-embedding-batch-size</span> <span class="n">256</span> <span class="p">-</span><span class="n">-repeat</span> <span class="n">3</span> <span class="p">`</span>
+  <span class="p">-</span><span class="n">-output</span> <span class="n">benchmark-real</span><span class="p">-</span><span class="n">10000</span><span class="p">.</span><span class="n">json</span>
+</code></pre></div>
+<p>For the required corpus-size matrix, use fixed 1,000-, 5,000-, and 10,000-file
+subsets and run each configuration at least three times. The script emits a
+machine-readable JSON record containing machine metadata, corpus bytes, Haydar
+configuration, methodology, and every raw run. Publish medians from the raw runs;
+retain the JSON as release evidence.</p>
+<div class="admonition warning">
+<p class="admonition-title">Isolated data directory</p>
+<p>Both modes clean up only their own temporary directories. The
+script rejects a data directory that contains, or is contained by, the
+corpus. A user-provided corpus is never modified or deleted.</p>
+</div>
+<h2 id="frozen-retrieval-comparison">Frozen retrieval comparison</h2>
+<p>The <a href="https://github.com/sumitk-2908/haydar/blob/master/scripts/relevance.psv">synthetic answer key</a> contains one row per file. The columns are the relative name, passage and zero or more meaning queries, separated by pipes. Only document content goes into the temporary corpus. The runner adds surrounding text to the late passage and renders four signs for OCR. It uses a separate profile, the local MiniLM snapshot, the development ripgrep binary, Arial and installed English Tesseract. Run from the repository root with Pillow and the OCR dependencies installed.</p>
+<div class="highlight"><pre><span></span><code><span class="n">python</span> <span class="n">scripts</span><span class="p">/</span><span class="n">bench_relevance</span><span class="p">.</span><span class="n">py</span> <span class="p">-</span><span class="n">-tokens</span> <span class="n">160</span> <span class="p">-</span><span class="n">-compare</span> <span class="n">docs</span><span class="p">/</span><span class="n">benchmarks</span><span class="p">/</span><span class="n">beta</span><span class="p">.</span><span class="n">json</span> <span class="p">-</span><span class="n">-output</span> <span class="n">results</span><span class="p">/</span><span class="n">160</span><span class="p">.</span><span class="n">json</span>
+<span class="n">python</span> <span class="n">scripts</span><span class="p">/</span><span class="n">bench_relevance</span><span class="p">.</span><span class="n">py</span> <span class="p">-</span><span class="n">-tokens</span> <span class="n">224</span> <span class="p">-</span><span class="n">-compare</span> <span class="n">docs</span><span class="p">/</span><span class="n">benchmarks</span><span class="p">/</span><span class="n">beta</span><span class="p">.</span><span class="n">json</span> <span class="p">-</span><span class="n">-output</span> <span class="n">results</span><span class="p">/</span><span class="n">224</span><span class="p">.</span><span class="n">json</span>
+</code></pre></div>
+<p>For a baseline, omit <code>--tokens</code> and set <code>PYTHONPATH</code> to that checkout's <code>src</code> directory before invoking the same runner. The recorded release used tag v0.8.0 (381ecc0). The beta used the pre-H working tree based on 8ff0624 with phases A through G. The runner rejects comparisons across different answer keys or model revisions.</p>
+<table>
+<thead>
+<tr>
+<th>Report</th>
+<th style="text-align: right;">English Hit@1</th>
+<th style="text-align: right;">Hit@5</th>
+<th style="text-align: right;">MRR@5</th>
+<th style="text-align: right;">Wrong top folder</th>
+<th style="text-align: right;">Missed English passages</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="../benchmarks/release.json">Release</a></td>
+<td style="text-align: right;">94%</td>
+<td style="text-align: right;">96%</td>
+<td style="text-align: right;">0.95</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">2</td>
+</tr>
+<tr>
+<td><a href="../benchmarks/beta.json">Beta</a></td>
+<td style="text-align: right;">94%</td>
+<td style="text-align: right;">96%</td>
+<td style="text-align: right;">0.95</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">2</td>
+</tr>
+<tr>
+<td><a href="../benchmarks/tokens160.json">160 tokens</a></td>
+<td style="text-align: right;">96%</td>
+<td style="text-align: right;">100%</td>
+<td style="text-align: right;">0.98</td>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td><a href="../benchmarks/tokens224.json">224 tokens</a></td>
+<td style="text-align: right;">96%</td>
+<td style="text-align: right;">100%</td>
+<td style="text-align: right;">0.98</td>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">0</td>
+</tr>
+</tbody>
+</table>
+<p>Rank is the first matching file in the top five. A miss contributes zero reciprocal rank. The reports identify queries by zero-based order and list every worsened rank. The 50 English queries are two per target file. Both token settings recovered queries 44 and 45 without a loss. The 224-token preset used 57 chunks compared with 61 at 160 tokens. All five multilingual queries ranked first on this small set. OCR ranked three of four first and missed query 57 in every run. The release also returned the excluded keyword in case 3. Both token runs passed the scope, keyword and stored-passage checks.</p>
+<p>The six unrelated semantic queries returned top similarities up to 0.406. The provisional weak-match label starts below 0.42 and keeps the results visible. Retest on a larger independent set before treating this as a reliable cutoff.</p>
+<h2 id="desktop-measurements">Desktop measurements</h2>
+<p>Use a dedicated Windows desktop with 16 GB RAM, a local SSD, the model already cached and <code>psutil</code> installed. Keep other workloads and power settings stable. The benchmark opens and hides a real search window, so leave the desktop idle. Each run starts separate indexing and GUI interpreters under a new temporary profile with network model access disabled. The deterministic 1k and 5k subsets are prefixes of the 10k mix of text, Markdown, CSV, Python and JSON files. These short documents do not represent large PDF or OCR workloads.</p>
+<div class="highlight"><pre><span></span><code><span class="n">python</span> <span class="n">scripts</span><span class="p">/</span><span class="n">bench_desktop</span><span class="p">.</span><span class="n">py</span> <span class="p">-</span><span class="n">-output</span> <span class="n">results</span><span class="p">/</span><span class="n">matrix</span>
+<span class="n">python</span> <span class="n">scripts</span><span class="p">/</span><span class="n">bench_desktop</span><span class="p">.</span><span class="n">py</span> <span class="p">-</span><span class="n">-sizes</span> <span class="n">10000</span> <span class="p">-</span><span class="n">-repeat</span> <span class="n">1</span> <span class="p">-</span><span class="n">-hours</span> <span class="n">8</span> <span class="p">-</span><span class="n">-output</span> <span class="n">results</span><span class="p">/</span><span class="n">soak</span>
+</code></pre></div>
+<p>The default matrix runs each size three times. It requires a completed index and matching file counts. Cold focus starts at process launch. Native Windows focus latency starts at the hotkey listener callback and excludes OS key delivery. The Qt probe times the final key through the first result row paint, including debounce. It measures 100 warm queries, 100 previews and 100 queries during repeated forced indexing. Pause starts after the concurrent queries. Quit includes interpreter exit. The soak edits one file each minute and verifies the watcher's stored hash. Offscreen runs omit native activation and only exercise the Qt pipeline.</p>
+<h3 id="offscreen-smoke-measurements">Offscreen smoke measurements</h3>
+<p>Both runs used the same 1,000 files, local MiniLM and persistent Chroma on Windows 11. Each condition includes 100 samples. The working tree included uncommitted changes on top of 8ff0624. Other tests ran during the first measurement. Workloads differed, so these runs cannot isolate the effect of the code change.</p>
+<table>
+<thead>
+<tr>
+<th>Run</th>
+<th style="text-align: right;">Warm p95</th>
+<th style="text-align: right;">During indexing p95</th>
+<th style="text-align: right;">Preview p95</th>
+<th style="text-align: right;">Quit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="../benchmarks/offscreen-before.json">Before limiting inference slices</a></td>
+<td style="text-align: right;">357 ms</td>
+<td style="text-align: right;">2,173 ms</td>
+<td style="text-align: right;">107 ms</td>
+<td style="text-align: right;">2.27 s</td>
+</tr>
+<tr>
+<td><a href="../benchmarks/offscreen-after.json">16 chunks per inference call</a></td>
+<td style="text-align: right;">291 ms</td>
+<td style="text-align: right;">586 ms</td>
+<td style="text-align: right;">103 ms</td>
+<td style="text-align: right;">2.12 s</td>
+</tr>
+</tbody>
+</table>
+<p>The second run took 16.52 seconds to index, committed the first batch at 8.72 seconds and peaked at 678 MiB RSS during indexing. The first semantic query after a fresh GUI launch took 7.80 seconds.</p>
+<h3 id="native-windows-measurements-25-december-2026">Native Windows measurements, 25 December 2026</h3>
+<p>Windows 11 x64, 15.65 GiB RAM, Intel family 6 model 186, 12 logical CPUs, Python 3.12.10, CPU-only MiniLM revision <code>1110a243fdf4706b3f48f1d95db1a4f5529b4d41</code> and persistent Chroma. The working tree included changes on top of <code>4165295</code>. All nine runs indexed the expected file count and exited cleanly. Each latency column gives the median of three per-run p95 values in milliseconds, with 100 observations per run.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">Files</th>
+<th style="text-align: right;">Focus</th>
+<th style="text-align: right;">Warm result</th>
+<th style="text-align: right;">Preview</th>
+<th style="text-align: right;">During indexing</th>
+<th style="text-align: right;">Index time (s)</th>
+<th style="text-align: right;">Indexing peak RSS (MiB)</th>
+<th style="text-align: right;">Desktop RSS (MiB)</th>
+<th style="text-align: right;">Database after load (MiB)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1,000</td>
+<td style="text-align: right;">24.15</td>
+<td style="text-align: right;">327.23</td>
+<td style="text-align: right;">105.38</td>
+<td style="text-align: right;">659.00</td>
+<td style="text-align: right;">14.62</td>
+<td style="text-align: right;">672.02</td>
+<td style="text-align: right;">830.53</td>
+<td style="text-align: right;">22.41</td>
+</tr>
+<tr>
+<td style="text-align: right;">5,000</td>
+<td style="text-align: right;">23.73</td>
+<td style="text-align: right;">302.88</td>
+<td style="text-align: right;">104.58</td>
+<td style="text-align: right;">667.93</td>
+<td style="text-align: right;">48.73</td>
+<td style="text-align: right;">693.78</td>
+<td style="text-align: right;">845.48</td>
+<td style="text-align: right;">38.02</td>
+</tr>
+<tr>
+<td style="text-align: right;">10,000</td>
+<td style="text-align: right;">18.37</td>
+<td style="text-align: right;">292.27</td>
+<td style="text-align: right;">105.26</td>
+<td style="text-align: right;">638.43</td>
+<td style="text-align: right;">89.86</td>
+<td style="text-align: right;">708.06</td>
+<td style="text-align: right;">860.21</td>
+<td style="text-align: right;">57.58</td>
+</tr>
+</tbody>
+</table>
+<p>At 10k the median cold focus took 783 ms and the first query took 9.01 s. First commit took 6.16 s, pause acknowledgement 939 ms and quit 1.32 s. Before the watcher changes, median warm and concurrent p95 were 309 and 672 ms, and indexing took 88.05 s. Idle CPU samples now follow a 15-second settling period, so they cannot isolate the effect of the watcher change.</p>
+<p>For this exact 10k corpus and machine, investigate a three-run median above 91 s indexing, 710 MiB peak indexing RSS, 861 MiB desktop RSS or 58 MiB loaded database size. These review thresholds round the largest observed post-change run up to the next whole unit. They are sensitive to machine load. Repeat the matrix before treating an overage as a regression.</p>
+<p>The 15-minute and three-hour runs verified 15/15 and 180/180 edits respectively. The longer run had zero queue drops, OS overflows or writer failures. Verification averaged 2.06 s and peaked at 4.55 s. Median normalized idle CPU was 0.14%. The fitted RSS trend was +3.21 MiB/hour and database growth was zero. The eight-hour check is still pending.</p>
+<h2 id="indexing-results">Indexing results</h2>
+<p>Historical measurements from the original test machine (<code>Intel64 Family 6 Model 186 Stepping 2</code>, 12 logical CPUs, 15.6 GB RAM, Python 3.12.10, CPU only, <code>all-MiniLM-L6-v2</code>). Each configuration ran in its own isolated subprocess so ChromaDB HNSW mmaps and cold-start RSS did not contaminate subsequent runs.</p>
+<h3 id="phase-0-batch-size-sweep-real-store-200-synthetic-docs-16-kb-avg-223-chunks-8-workers">Phase 0 batch-size sweep (real store, 200 synthetic docs, ~1.6 KB avg, 223 chunks, 8 workers)</h3>
+<table>
+<thead>
+<tr>
+<th>Batch size</th>
+<th>Model load (s)</th>
+<th>Index wall time (s)</th>
+<th>Chunks/s</th>
+<th>Peak RSS (MB)</th>
+<th>Cold (ms)</th>
+<th>Warm median (ms)</th>
+<th>Warm p95 (ms)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>64</td>
+<td>7.63</td>
+<td>6.68</td>
+<td>33.4</td>
+<td>825.6</td>
+<td>22.7</td>
+<td>13.5</td>
+<td>17.2</td>
+</tr>
+<tr>
+<td>128</td>
+<td>7.43</td>
+<td>6.54</td>
+<td>34.1</td>
+<td>830.3</td>
+<td>23.0</td>
+<td>14.2</td>
+<td>16.7</td>
+</tr>
+<tr>
+<td>256</td>
+<td>7.23</td>
+<td>6.58</td>
+<td>33.9</td>
+<td>819.4</td>
+<td>38.6</td>
+<td>13.8</td>
+<td>23.9</td>
+</tr>
+<tr>
+<td>512</td>
+<td>22.07*</td>
+<td>24.53*</td>
+<td>9.1*</td>
+<td>776.6</td>
+<td>72.0*</td>
+<td>49.8*</td>
+<td>84.4*</td>
+</tr>
+<tr>
+<td>1000</td>
+<td>24.30*</td>
+<td>24.97*</td>
+<td>8.9*</td>
+<td>781.9</td>
+<td>77.2*</td>
+<td>47.2*</td>
+<td>85.0*</td>
+</tr>
+</tbody>
+</table>
+<p><em>*Power/hybrid P/E-core clock throttling shifted mid-sweep (visible in <code>model_load_s</code> jumping from ~7.4 s to ~22–24 s).</em></p>
+<h3 id="phase-0-worker-count-sweep-mocked-store-1000-synthetic-docs-1092-chunks-batch-size-128">Phase 0 worker-count sweep (mocked store, 1,000 synthetic docs, 1,092 chunks, batch size 128)</h3>
+<table>
+<thead>
+<tr>
+<th>Workers</th>
+<th>Wall time (s)</th>
+<th>Files/min</th>
+<th>Peak RSS (MB)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>4</td>
+<td>4.82</td>
+<td>12,448</td>
+<td>179.8</td>
+</tr>
+<tr>
+<td>8</td>
+<td>4.96</td>
+<td>12,101</td>
+<td>257.4</td>
+</tr>
+<tr>
+<td>16 (<code>min(32, cpu+4)</code>)</td>
+<td>6.27</td>
+<td>9,569</td>
+<td>393.9</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Chosen Phase 0 defaults:</strong> ramp embedding batches <code>64 → 128 → 256</code> (steady-state cap <code>256</code>, no throughput gain at <code>1000</code> and faster first commits/ETA) and cap extraction workers at <code>min(4, max(1, os.cpu_count() or 1))</code> (fastest extraction and ~214 MB lower peak RSS than 16 threads).</p>
+<h3 id="mocked-pipeline-1000-files">Mocked pipeline, 1,000 files</h3>
+<p>The 1,000-file default-generator (<code>~256 KB</code> random text, 76,824 chunks) probe measured <code>50.19 s</code>, <code>481.9 MB</code> peak RSS, <code>19.9 files/s</code>, <code>4.96 MB/s</code> (<code>batch_size=128</code>, 1 repeat). The full 10,000-file 3-repeat matrix remains pending.</p>
+<h3 id="real-end-to-end-indexing">Real end-to-end indexing</h3>
+<table>
+<thead>
+<tr>
+<th>Corpus</th>
+<th>Wall time (s)</th>
+<th>Files/min</th>
+<th>Peak RSS (MB)</th>
+<th>Index size (MB)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1,000 realistic docs (1.5 KB avg, 1,092 chunks, 1 run)</td>
+<td>87.39</td>
+<td>686.6</td>
+<td>843.0</td>
+<td>18.84</td>
+</tr>
+</tbody>
+</table>
+<h2 id="semantic-search-latency">Semantic search latency</h2>
+<p>Latency is measured inside the process from calling semantic search until the
+first non-empty result batch. The first query is labelled cold within the same process after indexing. It does not measure application startup. The harness
+then reports median and p95 across 30 warm queries. This excludes UI typing and
+debounce time and fails the run if any benchmark query returns no result.</p>
+<table>
+<thead>
+<tr>
+<th>Corpus</th>
+<th>Cold first result (ms)</th>
+<th>Warm median (ms)</th>
+<th>Warm p95 (ms)</th>
+<th>Idle search RSS (MB)</th>
+<th>Queries</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1,000 realistic docs (1,092 chunks, 1 run)</td>
+<td>20.9</td>
+<td>13.2</td>
+<td>17.0</td>
+<td>649.9</td>
+<td><code>DEFAULT_QUERIES</code> (5 cycled to 31)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="publication-rule">Publication rule</h2>
+<p>Reserve claims about end-to-end throughput, memory or latency for runs with
+the real store. Before publishing a speed claim in the README, commit the
+benchmark JSON for the 10,000-file run. Report the latency statistic, corpus
+size, CPU and RAM alongside a link to this methodology.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "search.highlight", "content.code.copy"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

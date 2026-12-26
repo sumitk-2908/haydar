@@ -1,0 +1,65 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "logical_cpus": 12,
+    "python": "3.12.10",
+    "processor": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+    "haydar_version": "0.8.0",
+    "gpu_used": false,
+    "memory_sampler": "psutil RSS sampled every 20 ms",
+    "commit": "8ff062471f122d8ab1b842558a2a2a6a1679f4b4",
+    "installed_ram_gb": 15.648929595947266
+  },
+  "files": 1000,
+  "corpus_bytes": 54790,
+  "mix": {
+    "txt": 200,
+    "md": 200,
+    "csv": 200,
+    "py": 200,
+    "json": 200
+  },
+  "index": {
+    "run": 1,
+    "wall_time_seconds": 26.437999999994645,
+    "peak_rss_mb": 672.9765625,
+    "rss_delta_mb": 624.34765625,
+    "files_per_second": 37.82434374764364,
+    "megabytes_per_second": 0.001976390642102618,
+    "files_indexed": 1000,
+    "chunks_stored": 1000,
+    "database_size_mb": 8.446304321289062,
+    "idle_search_rss_mb": 607.98828125,
+    "cold_search_ms": 102.04260001773946,
+    "warm_search_median_ms": 37.93960000621155,
+    "warm_search_p95_ms": 91.84718501346653,
+    "first_commit_seconds": 13.562999999994645,
+    "model_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+  },
+  "desktop": {
+    "platform": "offscreen",
+    "samples": 100,
+    "cold_focus_ms": 1451.2540999858174,
+    "first_query_ms": 16322.234599996591,
+    "warm": {
+      "p50_ms": 321.87284999236,
+      "p95_ms": 357.40938998933416,
+      "count": 100
+    },
+    "preview": {
+      "p50_ms": 99.43285002373159,
+      "p95_ms": 107.14028502261499,
+      "count": 100
+    },
+    "during_index": {
+      "p50_ms": 1122.894100000849,
+      "p95_ms": 2173.103504984465,
+      "count": 100
+    },
+    "pause_ack_ms": 1515.9280000079889,
+    "idle_cpu_percent": 0.0,
+    "rss_bytes": 857030656,
+    "growth": [],
+    "quit_ms": 2266.293799999403
+  }
+}
